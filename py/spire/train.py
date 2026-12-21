@@ -839,6 +839,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["hard_case"]["fork_actors"]
         if hc.fork_actor_p_hard < 0.0:
             del d["hard_case"]["fork_actor_p_hard"]
+        if hc.seed_min_floor == 0:
+            del d["hard_case"]["seed_min_floor"]
+        if not hc.seed_floor_priority:
+            del d["hard_case"]["seed_floor_priority"]
     if not cfg.random_ban.on:
         del d["random_ban"]
     if cfg.model.critic is None:  # a run without the critic has the config.json of tree p4

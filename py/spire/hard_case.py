@@ -124,6 +124,9 @@ class HardCaseConfig:
     socket_dir: str = "/tmp/spire-hc"
     accept_timeout: float = 30.0
     seed: int = 0
+    # Optional floor filter & Act-3-Boss prioritization for Windows-native seed_replay (0 / False = off)
+    seed_min_floor: int = 0
+    seed_floor_priority: bool = False
 
     def __post_init__(self) -> None:
         assert self.mode in HARD_CASE_MODES, f"hard_case.mode {self.mode!r}: expected one of {HARD_CASE_MODES}"
@@ -205,6 +208,9 @@ class HardCaseConfig:
         assert math.isfinite(self.accept_timeout) and self.accept_timeout > 0.0, \
             f"hard_case.accept_timeout {self.accept_timeout}"
         assert isinstance(self.seed, int) and not isinstance(self.seed, bool), f"hard_case.seed {self.seed!r}"
+        assert isinstance(self.seed_min_floor, int) and not isinstance(self.seed_min_floor, bool) and self.seed_min_floor >= 0, \
+            f"hard_case.seed_min_floor {self.seed_min_floor!r}: must be int >= 0"
+        assert isinstance(self.seed_floor_priority, bool), f"hard_case.seed_floor_priority {self.seed_floor_priority!r}"
 
     @property
     def on(self) -> bool:
@@ -564,6 +570,7 @@ class LossSeedEntry:
     seed: str  # canonicalized 12-character seed
     added_version: int
     replays: int = 0
+    floor: int = 0
 
 
 class LossSeedPool:
@@ -585,10 +592,12 @@ class LossSeedPool:
     def __len__(self) -> int:
         return len(self._entries)
 
-    def add(self, job: "EpisodeJob", *, version: int) -> bool:
-        """Record a lost normal-game seed. Rejects empty seeds, duplicates, and excluded panel seeds."""
+    def add(self, job: "EpisodeJob", *, version: int, floor: int = 0) -> bool:
+        """Record a lost normal-game seed. Rejects empty seeds, duplicates, low-floor losses, and excluded panel seeds."""
         raw_seed = getattr(job, "seed", None)
         if not raw_seed:
+            return False
+        if self.cfg.seed_min_floor > 0 and int(floor) < self.cfg.seed_min_floor:
             return False
         s = _canon_seed(raw_seed)
         if s in self.exclude:
@@ -600,7 +609,7 @@ class LossSeedPool:
             old = self._entries.popleft()
             self._seeds.discard(old.seed)
             self.evicted_capacity += 1
-        self._entries.append(LossSeedEntry(job=job, seed=s, added_version=int(version), replays=0))
+        self._entries.append(LossSeedEntry(job=job, seed=s, added_version=int(version), replays=0, floor=max(0, int(floor))))
         self._seeds.add(s)
         self.added += 1
         return True
@@ -630,7 +639,15 @@ class LossSeedPool:
         n = len(self._entries)
         if n == 0:
             return None
-        idx = int(rng.integers(n))
+        if self.cfg.seed_floor_priority and n > 1:
+            weights = np.fromiter(((max(1, e.floor) / 46.0) ** 2 for e in self._entries), dtype=np.float64, count=n)
+            w_sum = float(weights.sum())
+            if w_sum > 0.0:
+                idx = int(rng.choice(n, p=weights / w_sum))
+            else:
+                idx = int(rng.integers(n))
+        else:
+            idx = int(rng.integers(n))
         entry = self._entries[idx]
         assert entry.seed not in self.exclude, f"eval-panel seed {entry.seed!r} leaked into LossSeedPool"
         entry.replays += 1

@@ -2631,7 +2631,9 @@ class Actor:
                     admit = (not hc.cfg.free_plan_only) or (env.plan_init == 0 and env.plan_id == 0)
                     if admit:
                         if hc.seed_pool is not None and env.job is not None:
-                            hc.seed_pool.add(env.job, version=self.policy.version)
+                            f_src = env.terminal if env.terminal is not None else env.last_frame
+                            loss_fl = int(f_src.gvals[int(G.TOTAL_FLOOR)]) if f_src is not None else 0
+                            hc.seed_pool.add(env.job, version=self.policy.version, floor=loss_fl)
                         if hc.fork_bank is not None and hc.cfg.source_probs[1] > 0.0 and env.hc_pending_snaps:
                             self._hc_commit_pending(env)
                         elif env.hc_pending_snaps:
