@@ -499,7 +499,7 @@ def pad_sr_role_emb_state_dict(
 ) -> dict[str, Tensor]:
     """Ensure ``structured_obs.sr_role_emb.weight`` has at least ``target_rows`` rows.
 
-    Existing Calc3/Calc4 checkpoints already allocate ``N_SR_ROLES = 8`` rows (0 pad, 1..5 base,
+    Existing ``1130all`` checkpoints already allocate ``N_SR_ROLES = 8`` rows (0 pad, 1..5 base,
     6..7 Calc4) and pass through bit-for-bit unchanged. If a legacy checkpoint had fewer rows
     (e.g. 6 -> 8), new trailing rows are zero-initialized so Step-0 forward diff on all Calc3
     (``16775963``) frames is exact ``0.0`` (``torch.equal``).
@@ -543,8 +543,7 @@ def zero_init_calc4_sr_roles_state_dict(state: Mapping[str, Tensor]) -> dict[str
 
     Returns a cloned ``state_dict`` with rows ``[6:8]`` of ``structured_obs.sr_role_emb.weight``
     zeroed while keeping rows ``[0:6]`` and every other tensor bit-for-bit identical. Never called
-    during pre-Calc4 (e.g. ``795 / 6939 / 15131 / 16775963``) forward; intended as an opt-in helper
-    when activating Calc4 (``33553179``).
+    during ``16775963`` forward; intended as an opt-in helper when activating Calc4 (``33553179``).
     """
     out = {k: v.detach().clone() for k, v in state.items()}
     w = out.get(SR_ROLE_EMB_KEY)
@@ -555,10 +554,7 @@ def zero_init_calc4_sr_roles_state_dict(state: Mapping[str, Tensor]) -> dict[str
 
 @torch.no_grad()
 def zero_init_calc4_sr_roles(module: nn.Module) -> bool:
-    """In-place companion to :func:`zero_init_calc4_sr_roles_state_dict` on a ``SpireNet`` or ``StructuredObsModule``.
-
-    Never called during pre-Calc4 (e.g. ``795 / 6939 / 15131 / 16775963``) forward.
-    """
+    """In-place companion to :func:`zero_init_calc4_sr_roles_state_dict` on a ``SpireNet`` or ``StructuredObsModule``."""
     so = module if isinstance(module, StructuredObsModule) else getattr(module, "structured_obs", None)
     if not isinstance(so, StructuredObsModule):
         return False

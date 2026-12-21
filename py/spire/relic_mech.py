@@ -241,6 +241,61 @@ class MechShared:
     p_usable: Tensor | None = None
 
 
+_MECH_SHARED_FIELDS: tuple[str, ...] = (
+    "row_id",
+    "sink_b_rows",
+    "sink_bt_rows",
+    "tok_ok",
+    "b_tok",
+    "tok_idx_clamped",
+    "tok_idx_read",
+    "rel0_tok_ok",
+    "rel0_tok",
+    "rel0_b",
+    "act_seat_num",
+    "act_seat_of_tok",
+    "has_act_seat",
+    "is_act_seat",
+    "seat_b",
+    "turn_b",
+    "has_turn_b",
+    "is_relic",
+    "is_rel_own",
+    "is_cr",
+    "cr_kind",
+    "cr_seat",
+    "cr_alive",
+    "cr_hit",
+    "cr_hp",
+    "cr_block",
+    "is_enemy_alive",
+    "tok_role",
+    "is_pow",
+    "pw_tok",
+    "pw_on_p",
+    "pw_on_e",
+    "orb_b",
+    "is_card",
+    "c_in_hand",
+    "is_pot",
+    "p_owned",
+    "p_usable",
+)
+
+
+def pack_mech_shared(sh: MechShared) -> tuple[Tensor | None, ...]:
+    """Flatten :class:`MechShared` tensor fields into a fixed-length tuple for modular ``torch.compile``."""
+    return tuple(getattr(sh, name) for name in _MECH_SHARED_FIELDS)
+
+
+def unpack_mech_shared(packed: tuple[Tensor | None, ...], B: int, T: int, M: int, dev: torch.device) -> MechShared:
+    """Reconstruct :class:`MechShared` from :func:`pack_mech_shared`."""
+    sink_b = MECH_SINK_B if dev.type == "cuda" else 1
+    sink_bt = MECH_SINK_BT if dev.type == "cuda" else 1
+    kw = dict(zip(_MECH_SHARED_FIELDS, packed))
+    return MechShared(B=B, T=T, BT=B * T, M=M, dev=dev, sink_b=sink_b, sink_bt=sink_bt, **kw)  # type: ignore[arg-type]
+
+
 def build_mech_shared(
     slots: MechSlots,
     seat_cols: Tensor,
@@ -458,12 +513,16 @@ RELIC_MECH_INIT_SEED = 0x52454C4D  # "RELM"
 RELIC_EMB_STD = 0.25
 
 # Relics whose DisplayAmount counts DOWN (remaining uses/combats) rather than UP (0 -> thresh)
-COUNTDOWN_RELICS = frozenset({
+COUNTDOWN_RELICS_V1 = frozenset({
     "WONGOS_MYSTERY_TICKET",
     "WINGED_BOOTS",
     "EMBER_TEA",
     "BONE_TEA",
     "PAELS_LEGION",
+})
+COUNTDOWN_RELICS = COUNTDOWN_RELICS_V1 | frozenset({
+    "SILVER_CRUCIBLE",
+    "PAELS_TOOTH",
 })
 
 # ShowCounter relics whose integer threshold is hardcoded in STS2 C# rather than catalog vars
@@ -513,12 +572,16 @@ D_CNT_EMB = 16
 D_REM_EMB = 16
 RELIC_IN_DIM = N_RELIC_MECH + D_CNT_EMB + D_REM_EMB + N_RELIC_FLAGS  # 72
 
-N_GLOBAL_POOL = 20
+# [CALC6R5_RELIC_MECH_V2] Expand 0-hop GLOBAL pool 20 -> 24 (GLOBAL_IN_DIM: 29 -> 33)
+N_GLOBAL_POOL_V1 = 20
+N_GLOBAL_POOL_V2 = 4
+N_GLOBAL_POOL = N_GLOBAL_POOL_V1 + N_GLOBAL_POOL_V2  # 24
 N_GLOBAL_CROSS = 9
-GLOBAL_IN_DIM = N_GLOBAL_POOL + N_GLOBAL_CROSS  # 29
+GLOBAL_IN_DIM_V1 = N_GLOBAL_POOL_V1 + N_GLOBAL_CROSS  # 29
+GLOBAL_IN_DIM = N_GLOBAL_POOL + N_GLOBAL_CROSS  # 33
 
 
-def parse_relic_entry(rec: Mapping[str, Any], name: str = "") -> tuple[np.ndarray, int]:
+def parse_relic_entry(rec: Mapping[str, Any], name: str = "", *, v2: bool = False) -> tuple[np.ndarray, int]:
     """Parse one catalog.json relic record into (mech_vec[32], trigger_threshold)."""
     vec = np.zeros(N_RELIC_MECH, dtype=np.float32)
     txt = str(rec.get("text") or "")
@@ -535,7 +598,12 @@ def parse_relic_entry(rec: Mapping[str, Any], name: str = "") -> tuple[np.ndarra
         vec[M_CONSERVE_ENERGY] = 1.0
     if re.search(r"block.*persists|block is not removed|lose up to.*block", tl):
         vec[M_CONSERVE_BLOCK] = 1.0
-    if re.search(r"retain.*hand|do not discard your hand|not discard.*hand", tl):
+    retain_pat = (
+        r"retain.*hand|do not discard your hand|not discard.*hand|no longer discard.*hand"
+        if v2
+        else r"retain.*hand|do not discard your hand|not discard.*hand"
+    )
+    if re.search(retain_pat, tl):
         vec[M_RETAIN_HAND] = 1.0
 
     if re.search(r"every time you play.*attack.*in a single turn", tl):
@@ -556,6 +624,8 @@ def parse_relic_entry(rec: Mapping[str, Any], name: str = "") -> tuple[np.ndarra
         and not vec[M_CNT_SKILL_PERSIST]
     ):
         vec[M_CNT_CARD_TURN if "in a single turn" in tl else M_CNT_CARD_PERSIST] = 1.0
+    if v2 and nm == "BRILLIANT_SCARF":
+        vec[M_CNT_CARD_TURN] = 1.0
 
     if re.search(r"or fewer.*card|at most.*card", tl):
         vec[M_CARD_LIMIT_LE] = 1.0
@@ -649,7 +719,7 @@ def parse_relic_entry(rec: Mapping[str, Any], name: str = "") -> tuple[np.ndarra
     return vec, thresh
 
 
-def build_relic_mech_tables(catalog: Catalog | None, n_rows: int) -> tuple[np.ndarray, np.ndarray]:
+def build_relic_mech_tables(catalog: Catalog | None, n_rows: int, *, v2: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Return (mech_table (n_rows, 32) float32, thresh_table (n_rows,) int32)."""
     mech = np.zeros((n_rows, N_RELIC_MECH), dtype=np.float32)
     thresh = np.zeros((n_rows,), dtype=np.int32)
@@ -659,26 +729,27 @@ def build_relic_mech_tables(catalog: Catalog | None, n_rows: int) -> tuple[np.nd
     for idx, rec in catalog.entries.get("relic", {}).items():
         if 0 <= idx < n_rows and isinstance(rec, Mapping):
             nm = r_entries[idx] if idx < len(r_entries) else ""
-            v, th = parse_relic_entry(rec, nm)
+            v, th = parse_relic_entry(rec, nm, v2=v2)
             mech[idx] = v
             thresh[idx] = th
     return mech, thresh
 
 
-def build_relic_countdown_table(catalog: Catalog | None, n_rows: int) -> np.ndarray:
+def build_relic_countdown_table(catalog: Catalog | None, n_rows: int, *, v2: bool = False) -> np.ndarray:
     """Return boolean mask (n_rows,) marking relics whose counter counts DOWN (remaining uses/combats)."""
     cd = np.zeros((n_rows,), dtype=np.bool_)
     if catalog is None or "relic" not in catalog.vocab.categories:
         return cd
+    cd_set = COUNTDOWN_RELICS if v2 else COUNTDOWN_RELICS_V1
     for idx, nm in enumerate(catalog.vocab["relic"].entries):
         if idx >= n_rows:
             break
-        if nm.upper() in COUNTDOWN_RELICS:
+        if nm.upper() in cd_set:
             cd[idx] = True
     return cd
 
 
-def relic_mech_init(d_model: int, init_std: float) -> dict[str, Tensor]:
+def relic_mech_init(d_model: int, init_std: float, *, v2: bool = False) -> dict[str, Tensor]:
     """Deterministic initial tensors for RelicMech (shared by SpireNet init and checkpoint migration).
 
     Uses direct zero-initialized output projections (no scalar ``gate=0`` 2nd-order saddle point) so
@@ -686,13 +757,14 @@ def relic_mech_init(d_model: int, init_std: float) -> dict[str, Tensor]:
     input feature and immediately escape bf16 ULP rounding.
     """
     del init_std
+    g_dim = GLOBAL_IN_DIM if v2 else GLOBAL_IN_DIM_V1
     g = torch.Generator().manual_seed(RELIC_MECH_INIT_SEED)
     return {
         "cnt_emb.weight": torch.empty(18, D_CNT_EMB).normal_(0.0, RELIC_EMB_STD, generator=g),
         "rem_emb.weight": torch.empty(12, D_REM_EMB).normal_(0.0, RELIC_EMB_STD, generator=g),
         "relic_in.weight": torch.zeros(d_model, RELIC_IN_DIM),
-        "global_in.weight": torch.zeros(d_model, GLOBAL_IN_DIM),
-        "global_post.weight": torch.zeros(d_model, GLOBAL_IN_DIM),
+        "global_in.weight": torch.zeros(d_model, g_dim),
+        "global_post.weight": torch.zeros(d_model, g_dim),
     }
 
 
@@ -709,12 +781,22 @@ class RelicMech(nn.Module):
     _seat_cols: Tensor
     _turn_cols: Tensor
 
-    def __init__(self, layout: TokenLayout, catalog: Catalog | None, d_model: int, init_std: float) -> None:
+    def __init__(
+        self,
+        layout: TokenLayout,
+        catalog: Catalog | None,
+        d_model: int,
+        init_std: float,
+        *,
+        v2: bool = False,
+    ) -> None:
         super().__init__()
         self.n_relic_rows = layout.regions["relic"][1]
         self.d_model = d_model
-        mech, thresh = build_relic_mech_tables(catalog, self.n_relic_rows)
-        cd = build_relic_countdown_table(catalog, self.n_relic_rows)
+        self.v2 = bool(v2)
+        self.global_in_dim = GLOBAL_IN_DIM if self.v2 else GLOBAL_IN_DIM_V1
+        mech, thresh = build_relic_mech_tables(catalog, self.n_relic_rows, v2=self.v2)
+        cd = build_relic_countdown_table(catalog, self.n_relic_rows, v2=self.v2)
         self.register_buffer("relic_mech", torch.from_numpy(mech), persistent=False)
         self.register_buffer("relic_thresh", torch.from_numpy(thresh).long(), persistent=False)
         self.register_buffer("relic_countdown", torch.from_numpy(cd), persistent=False)
@@ -772,16 +854,27 @@ class RelicMech(nn.Module):
             if catalog is not None and "enum:RelicStatus" in catalog.vocab
             else 3
         )
+        self._id_stone_calendar = (
+            int(catalog.vocab["relic"].index.get("STONE_CALENDAR", -1))
+            if catalog is not None and "relic" in catalog.vocab.categories
+            else -1
+        )
+        # [CALC6R5_RELIC_MECH_V2] Vocab IDs for 4 new 0-hop GLOBAL armed channels
+        _rv = catalog.vocab["relic"].index if (catalog is not None and "relic" in catalog.vocab.categories) else {}
+        self._id_brilliant_scarf = int(_rv.get("BRILLIANT_SCARF", -1))
+        self._id_metronome = int(_rv.get("METRONOME", -1))
+        self._id_joss_paper = int(_rv.get("JOSS_PAPER", -1))
+        self._id_galactic_dust = int(_rv.get("GALACTIC_DUST", -1))
 
         self.cnt_emb = nn.Embedding(18, D_CNT_EMB)
         self.rem_emb = nn.Embedding(12, D_REM_EMB)
         self.relic_in = nn.Linear(RELIC_IN_DIM, d_model, bias=False)
-        self.global_in = nn.Linear(GLOBAL_IN_DIM, d_model, bias=False)
-        self.global_post = nn.Linear(GLOBAL_IN_DIM, d_model, bias=False)
+        self.global_in = nn.Linear(self.global_in_dim, d_model, bias=False)
+        self.global_post = nn.Linear(self.global_in_dim, d_model, bias=False)
         self.reset_deterministic(init_std)
 
     def reset_deterministic(self, init_std: float) -> None:
-        init = relic_mech_init(self.d_model, init_std)
+        init = relic_mech_init(self.d_model, init_std, v2=self.v2)
         with torch.no_grad():
             self.cnt_emb.weight.copy_(init["cnt_emb.weight"])
             self.rem_emb.weight.copy_(init["rem_emb.weight"])
@@ -789,7 +882,7 @@ class RelicMech(nn.Module):
             self.global_in.weight.copy_(init["global_in.weight"])
             self.global_post.weight.copy_(init["global_post.weight"])
 
-    def extract_mech(
+    def extract_raw_mech(
         self,
         types: Tensor,
         raw: Tensor,
@@ -800,9 +893,8 @@ class RelicMech(nn.Module):
         out_dtype: torch.dtype,
         *,
         shared: MechShared | None = None,
-    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
-        """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
-        ``(ent_parts [sum=70], ent_weight (d, 70), g_feat (B, 29), g_pre_weight (d, 29), g_post_weight (d, 29))``."""
+    ) -> tuple[list[Tensor], Tensor]:
+        """Pure no-grad feature extraction returning ``(ent_parts [sum=70], g_feat (B, 29))`` in ``out_dtype``."""
         with torch.no_grad():
             if shared is None:
                 shared = build_mech_shared(
@@ -841,27 +933,53 @@ class RelicMech(nn.Module):
             has_both = has_cnt & has_th
             cnt_eff = torch.where(is_rep_turn & has_both, cnt % th_pos, cnt)
             rem = torch.where(is_cd, cnt_eff.clamp_min(0), (thresh - cnt_eff).clamp_min(0))
-
-            cnt_idx = torch.where(has_cnt, cnt.clamp(0, 16), 17).long()
-            rem_idx = torch.where(has_both, rem.clamp(0, 10) + 1, 0).long()
-
-            is_armed_b = has_both & (rem == 1)
-            is_pre_armed_b = has_both & (rem == 2)
-            is_armed = is_armed_b.float()
-            is_pre_armed = is_pre_armed_b.float()
-            ratio = cnt_eff.float() / th_pos.float()
-            progress = torch.where(
-                has_both,
-                torch.where(is_cd, (1.0 - ratio).clamp(0.0, 1.0), ratio.clamp(0.0, 2.0)),
-                0.0,
-            )
+            if self.v2:
+                # [MECH_BUGFIX_1204] STONE_CALENDAR T7
+                is_sc_t7 = (
+                    is_relic
+                    & (rid == self._id_stone_calendar)
+                    & (self._id_stone_calendar > 0)
+                    & (~has_cnt)
+                    & (status == self._active_status_id)
+                    & (self._active_status_id > 0)
+                )
+                rem = torch.where(is_sc_t7, torch.zeros_like(rem), rem)
+                cnt_idx = torch.where(has_cnt, cnt.clamp(0, 16), 17).long()
+                rem_idx = torch.where(has_both | is_sc_t7, rem.clamp(0, 10) + 1, 0).long()
+                is_armed_b = (has_both & (rem == 1)) | is_sc_t7
+                is_pre_armed_b = has_both & (rem == 2)
+                is_armed = is_armed_b.float()
+                is_pre_armed = is_pre_armed_b.float()
+                ratio = cnt_eff.float() / th_pos.float()
+                progress = torch.where(
+                    is_sc_t7,
+                    1.0,
+                    torch.where(
+                        has_both,
+                        torch.where(is_cd, (1.0 - ratio).clamp(0.0, 1.0), ratio.clamp(0.0, 2.0)),
+                        0.0,
+                    ),
+                )
+            else:
+                cnt_idx = torch.where(has_cnt, cnt.clamp(0, 16), 17).long()
+                rem_idx = torch.where(has_both, rem.clamp(0, 10) + 1, 0).long()
+                is_armed_b = has_both & (rem == 1)
+                is_pre_armed_b = has_both & (rem == 2)
+                is_armed = is_armed_b.float()
+                is_pre_armed = is_pre_armed_b.float()
+                ratio = cnt_eff.float() / th_pos.float()
+                progress = torch.where(
+                    has_both,
+                    torch.where(is_cd, (1.0 - ratio).clamp(0.0, 1.0), ratio.clamp(0.0, 2.0)),
+                    0.0,
+                )
 
             # Pooled relic triggers using pre-indexed table + spread-sink index_add (zero contention)
             scales3 = torch.stack([torch.ones_like(is_armed), is_armed, is_pre_armed], dim=1)
             g_rows = self._g_mech_table[rid] * scales3[:, self._g_scale_idx]
             sample_r = torch.where(own_tok, shared.b_tok, shared.sink_b_rows)
             g_pool = (
-                torch.zeros((B + shared.sink_b, N_GLOBAL_POOL), device=dev, dtype=torch.float32)
+                torch.zeros((B + shared.sink_b, N_GLOBAL_POOL_V1), device=dev, dtype=torch.float32)
                 .index_add(0, sample_r, g_rows)[:B]
                 .clamp(0.0, 1.0)
             )
@@ -904,7 +1022,26 @@ class RelicMech(nn.Module):
                 ],
                 dim=-1,
             )
-            g_feat = torch.cat([g_pool, cross], dim=-1).to(out_dtype)
+            if self.v2:
+                # [CALC6R5_RELIC_MECH_V2] 4 new 0-hop armed trigger channels appended at indices 29..32
+                # (preserves exact K-index 0..28 order for bit-exact Step-0 parity in fp32 & bf16!)
+                v2_scarf = (
+                    (rid == self._id_brilliant_scarf)
+                    & (self._id_brilliant_scarf > 0)
+                    & ((cnt == 5) | ((status == self._active_status_id) & (self._active_status_id > 0)))
+                )
+                v2_metro = (rid == self._id_metronome) & (self._id_metronome > 0) & (cnt == 6)
+                v2_joss = (rid == self._id_joss_paper) & (self._id_joss_paper > 0) & has_cnt & ((cnt % 5) == 4)
+                v2_gdust = (rid == self._id_galactic_dust) & (self._id_galactic_dust > 0) & has_cnt & ((cnt % 10) == 9)
+                g_v2_rows = torch.stack([v2_scarf, v2_metro, v2_joss, v2_gdust], dim=1).float()
+                g_pool_v2 = (
+                    torch.zeros((B + shared.sink_b, N_GLOBAL_POOL_V2), device=dev, dtype=torch.float32)
+                    .index_add(0, sample_r, g_v2_rows)[:B]
+                    .clamp(0.0, 1.0)
+                )
+                g_feat = torch.cat([g_pool, cross, g_pool_v2], dim=-1).to(out_dtype)
+            else:
+                g_feat = torch.cat([g_pool, cross], dim=-1).to(out_dtype)
 
             # Cast tiny (n_relic_rows, 32) table to out_dtype BEFORE gather; fuse cnt+rem into 1 scatter!
             is_relic_f = is_relic.to(out_dtype).unsqueeze(-1)
@@ -916,12 +1053,33 @@ class RelicMech(nn.Module):
                 dim=-1,
             ).to(out_dtype) * is_relic_f
             ent_parts = [mech_dt, oh_cr, r_flags_b[:, :4], (progress.to(out_dtype) * is_relic_f.squeeze(-1)).unsqueeze(-1), r_flags_b[:, 4:]]
+        return ent_parts, g_feat
 
+    def mech_weights(self, out_dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor]:
+        """Return folded differentiable effective weights ``(ent_weight (d, 70), g_pre_w (d, 29), g_post_w (d, 29))``."""
         w = self.relic_in.weight.to(out_dtype)
         w_cnt = F.linear(w[:, 32:48], self.cnt_emb.weight.to(out_dtype))  # (d, 18)
         w_rem = F.linear(w[:, 48:64], self.rem_emb.weight.to(out_dtype))  # (d, 12)
         ent_w = torch.cat([w[:, :32], w_cnt, w_rem, w[:, 64:72]], dim=1)  # (d, 70)
-        return ent_parts, ent_w, g_feat, self.global_in.weight.to(out_dtype), self.global_post.weight.to(out_dtype)
+        return ent_w, self.global_in.weight.to(out_dtype), self.global_post.weight.to(out_dtype)
+
+    def extract_mech(
+        self,
+        types: Tensor,
+        raw: Tensor,
+        rel: Tensor,
+        dest: Tensor,
+        B: int,
+        T: int,
+        out_dtype: torch.dtype,
+        *,
+        shared: MechShared | None = None,
+    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
+        """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
+        ``(ent_parts [sum=70], ent_weight (d, 70), g_feat (B, 29), g_pre_weight (d, 29), g_post_weight (d, 29))``."""
+        ent_parts, g_feat = self.extract_raw_mech(types, raw, rel, dest, B, T, out_dtype, shared=shared)
+        ent_w, g_pre_w, g_post_w = self.mech_weights(out_dtype)
+        return ent_parts, ent_w, g_feat, g_pre_w, g_post_w
 
     def forward(
         self,

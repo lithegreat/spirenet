@@ -1761,23 +1761,18 @@ class ClassDeckMechModule(nn.Module):
             g_feat = torch.cat([deck_feat_b, combat_feat_b], dim=1)  # (B, 82)
             return card_feat, power_feat, relic_feat, opt_static_feat, row_lose_rid, row_gain_rid, g_feat
 
-    def forward(
+    def project_features(
         self,
-        types: Tensor,
-        raw: Tensor,
-        rel: Tensor,
-        dest: Tensor,
-        B: int,
-        T: int,
+        card_feat: Tensor,
+        power_feat: Tensor,
+        relic_feat: Tensor,
+        opt_static_feat: Tensor,
+        row_lose_rid: Tensor,
+        row_gain_rid: Tensor,
+        g_feat: Tensor,
         out_dtype: torch.dtype,
-        *,
-        shared: MechShared | None = None,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Return ``(ent_delta (M, d), g_pre_delta (B, d), g_post_delta (B, d))`` in ``out_dtype``."""
-        card_feat, power_feat, relic_feat, opt_static_feat, row_lose_rid, row_gain_rid, g_feat = (
-            self.extract_features(types, raw, rel, dest, B, T, shared=shared)
-        )
-        # Ent.CARD, Ent.POWER, Ent.RELIC, Ent.OPTION are strictly disjoint rows -> one fused GEMM
+        """Differentiable projection of pre-extracted ClassDeckMech features into ``out_dtype``."""
         w_opt = self.option_in.weight.to(out_dtype)
         ent_delta = F.linear(
             torch.cat([card_feat, power_feat, relic_feat, opt_static_feat], dim=1).to(out_dtype),
@@ -1791,8 +1786,7 @@ class ClassDeckMechModule(nn.Module):
                 dim=1,
             ),
         )
-        # RELIC_TRADER (LOSE, GAIN) learned relic embeddings via zero-contention LUT lookup
-        M = types.shape[0]
+        M = row_lose_rid.shape[0]
         ar_m = torch.arange(M, device=row_lose_rid.device, dtype=torch.long) % self.n_relic_rows
         lose_lut = F.linear(
             self.lose_relic_emb.weight.to(out_dtype),
@@ -1814,3 +1808,19 @@ class ClassDeckMechModule(nn.Module):
         g_pre_delta = F.linear(g_dt, self.global_in.weight.to(out_dtype))
         g_post_delta = F.linear(g_dt, self.global_post.weight.to(out_dtype))
         return ent_delta, g_pre_delta, g_post_delta
+
+    def forward(
+        self,
+        types: Tensor,
+        raw: Tensor,
+        rel: Tensor,
+        dest: Tensor,
+        B: int,
+        T: int,
+        out_dtype: torch.dtype,
+        *,
+        shared: MechShared | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return ``(ent_delta (M, d), g_pre_delta (B, d), g_post_delta (B, d))`` in ``out_dtype``."""
+        feats = self.extract_features(types, raw, rel, dest, B, T, shared=shared)
+        return self.project_features(*feats, out_dtype)

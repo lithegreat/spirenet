@@ -158,7 +158,13 @@ class ModelSection:
     random_ban_input: bool = False  # zero-init per-episode random-ban card-set conditioning (False = off)
     fool_mech: bool = False  # zero-init pure-Python Fool mechanism completion module (False = off)
     crystal_mech: bool = False  # zero-init pure-Python Crystal Sphere geometric mechanism module (False = off)
+    crystal_mech_v2: bool = False  # zero-init pure-Python Crystal Sphere v2 module (False = off)
     class_deck_mech: bool = False  # zero-init pure-Python Class & Deck mechanism module (False = off)
+    combat_tactical_v2: bool = False  # zero-init CombatTacticalV2 module (False = off)
+    pile_forecast_v1: bool = False  # zero-init PileForecastV1 module (False = off)
+    calc5_inputs: bool = False  # zero-init Calc5InputsModule (Tables 27-29 + GLOBAL[62..63])
+    calc6_inputs: bool = False  # zero-init Calc6InputsModule (Tables 30-31)
+    macro_obs_v1: bool = False  # zero-init MacroObsV1 module (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -171,7 +177,13 @@ class ModelSection:
         config = dataclasses.replace(config, random_ban_input=True) if self.random_ban_input else config
         config = dataclasses.replace(config, fool_mech=True) if self.fool_mech else config
         config = dataclasses.replace(config, crystal_mech=True) if self.crystal_mech else config
+        config = dataclasses.replace(config, crystal_mech_v2=True) if self.crystal_mech_v2 else config
         config = dataclasses.replace(config, class_deck_mech=True) if self.class_deck_mech else config
+        config = dataclasses.replace(config, combat_tactical_v2=True) if self.combat_tactical_v2 else config
+        config = dataclasses.replace(config, pile_forecast_v1=True) if self.pile_forecast_v1 else config
+        config = dataclasses.replace(config, calc5_inputs=True) if self.calc5_inputs else config
+        config = dataclasses.replace(config, calc6_inputs=True) if self.calc6_inputs else config
+        config = dataclasses.replace(config, macro_obs_v1=True) if self.macro_obs_v1 else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -1241,6 +1253,8 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
         a.reset_flags
         | (int(ResetFlag.STRUCTURED_REFS) if cfg.tokenizer.structured_obs else 0)
         | (int(ResetFlag.PUBLIC_INPUTS_V2) if cfg.tokenizer.public_inputs_v2 else 0)
+        | (int(ResetFlag.CALC5_TRUTH) if cfg.tokenizer.calc5_inputs else 0)
+        | (int(ResetFlag.CALC6_TRUTH) if cfg.tokenizer.calc6_inputs else 0)
     )
     if critic:
         assert cfg.ppo.critic is not None and cfg.model.config().critic is not None

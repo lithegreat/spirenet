@@ -500,7 +500,7 @@ class ClassMech(nn.Module):
             self.global_in.weight.copy_(init["global_in.weight"])
             self.global_post.weight.copy_(init["global_post.weight"])
 
-    def extract_mech(
+    def extract_raw_mech(
         self,
         types: Tensor,
         raw: Tensor,
@@ -511,9 +511,8 @@ class ClassMech(nn.Module):
         out_dtype: torch.dtype,
         *,
         shared: MechShared | None = None,
-    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
-        """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
-        ``(ent_parts [sum=91], ent_weight (d, 91), g_feat (B, 70), g_pre_weight (d, 70), g_post_weight (d, 70))``."""
+    ) -> tuple[list[Tensor], Tensor]:
+        """Pure no-grad feature extraction returning ``(ent_parts [sum=91], g_feat (B, 70))`` in ``out_dtype``."""
         with torch.no_grad():
             if shared is None:
                 shared = build_mech_shared(
@@ -922,7 +921,10 @@ class ClassMech(nn.Module):
             oh_am = torch.zeros((B, 18), device=dev, dtype=out_dtype)
             oh_am.scatter_(1, torch.stack([arr_idx, melody_bits + 10], dim=1), 1.0)
             g_feat = torch.cat([global_num.to(out_dtype), oh_am], dim=1)  # (B, 70)
+        return ent_parts, g_feat
 
+    def mech_weights(self, out_dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor]:
+        """Return folded differentiable effective weights ``(ent_weight (d, 91), g_pre_w (d, 70), g_post_w (d, 70))``."""
         w_var = self.var_in.weight.to(out_dtype)
         w_var_emb = F.linear(w_var[:, :D_VAR_VAL_EMB], self.var_val_emb.weight.to(out_dtype))  # (d, 19)
         ent_w = torch.cat(
@@ -956,6 +958,24 @@ class ClassMech(nn.Module):
             ],
             dim=1,
         )  # (d, 70)
+        return ent_w, g_pre_w, g_post_w
+
+    def extract_mech(
+        self,
+        types: Tensor,
+        raw: Tensor,
+        rel: Tensor,
+        dest: Tensor,
+        B: int,
+        T: int,
+        out_dtype: torch.dtype,
+        *,
+        shared: MechShared | None = None,
+    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
+        """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
+        ``(ent_parts [sum=91], ent_weight (d, 91), g_feat (B, 70), g_pre_weight (d, 70), g_post_weight (d, 70))``."""
+        ent_parts, g_feat = self.extract_raw_mech(types, raw, rel, dest, B, T, out_dtype, shared=shared)
+        ent_w, g_pre_w, g_post_w = self.mech_weights(out_dtype)
         return ent_parts, ent_w, g_feat, g_pre_w, g_post_w
 
     def forward(

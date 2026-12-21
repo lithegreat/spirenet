@@ -165,7 +165,15 @@ def load_localization_tables(extra_path: str | Path | None = None) -> dict[str, 
     env_game = os.environ.get("SPIREHOST_GAME_DIR")
     if env_game:
         candidates.append(Path(env_game) / "fair-localization-eng.json")
-    candidates.append(Path(__file__).resolve().parents[2] / "host" / "game" / "fair-localization-eng.json")
+    alt_dir = Path(__file__).resolve().parents[3]
+    candidates.extend([
+        Path("/workspace/sts2/host/game-v01140/fair-localization-eng.json"),
+        Path("/workspace/sts2/host/game-v01131/fair-localization-eng.json"),
+        Path("/workspace/sts2/host/game/fair-localization-eng.json"),
+        alt_dir / "advisor-mod" / "hostbuild" / "game" / "fair-localization-eng.json",
+        Path(r"C:\Users\yl\cc\sts2\alt\advisor-mod\hostbuild\game\fair-localization-eng.json"),
+        Path(r"C:\Users\yl\cc\sts2\runtime\fair-localization-eng.json"),
+    ])
     for p in candidates:
         key = str(p)
         if key in _LOC_CACHE:
@@ -183,12 +191,12 @@ def load_localization_tables(extra_path: str | Path | None = None) -> dict[str, 
 
 
 def require_localization_tables() -> None:
-    """Real runs of a model with ``tactical_mech``: stop when the localisation bundle is missing. Without it the power
-    tags would be parsed from catalog text only and the network would get inputs it was not trained on."""
+    """Real runs of a model with ``tactical_mech``: stop when the localisation bundle is missing."""
     if not load_localization_tables():
         raise FileNotFoundError(
             "fair-localization-eng.json not found: run host/tools/prepare_game_dir.py (it writes host/game/), or set "
-            "SPIREHOST_GAME_DIR / SPIREHOST_LOCALIZATION for this process")
+            "SPIREHOST_GAME_DIR / SPIREHOST_LOCALIZATION for this process"
+        )
 
 
 def parse_power_mech(name: str, rec: Mapping[str, Any] | None, loc_text: str = "") -> np.ndarray:
@@ -382,6 +390,24 @@ def tactical_mech_init(d_model: int, init_std: float) -> dict[str, Tensor]:
     }
 
 
+def _tactical_map_dp_step(
+    dp: Tensor,
+    eu12: Tensor,
+    ev: Tensor,
+    bias: Tensor,
+    mult: Tensor,
+    lo: Tensor,
+    hi: Tensor,
+) -> Tensor:
+    """Pure functional single 12-channel Map DAG DP relaxation step (compiled once & looped in CompiledSpireNet)."""
+    BT = bias.shape[0]
+    with torch.amp.autocast(dp.device.type, enabled=False):
+        nxt = torch.zeros_like(dp)
+        nxt.scatter_reduce_(0, eu12, dp.index_select(0, ev), reduce="amax", include_self=True)
+        nxt[:BT] = (bias + nxt[:BT] * mult).clamp(lo, hi)
+    return nxt
+
+
 class TacticalMech(nn.Module):
     """Direct zero-init PowerMech + ForecastMultiHitFix + 16-step GPU Map DAG DP + Shop/Event/Class Globals."""
 
@@ -446,8 +472,8 @@ class TacticalMech(nn.Module):
         self._id_hardened_shell = _opt_id(vocab, "power", "HARDENED_SHELL_POWER")
         self._id_slippery = _opt_id(vocab, "power", "SLIPPERY_POWER")
         self._id_hard_to_kill = _opt_id(vocab, "power", "HARD_TO_KILL_POWER")
-        # Independent truth-fix gate for Defect DarkOrb exact target tie-break & damage-cap powers:
-        # default ON iff public_inputs_v2=True, disable via SPIRE_DISABLE_DARK_ORB_FIX=1.
+        # Independent truth-fix gate for Defect DarkOrb exact target tie-break & damage-cap powers
+        # (agy-1129-second-sweep Item 3): default ON iff public_inputs_v2=True, disable via SPIRE_DISABLE_DARK_ORB_FIX=1.
         self._dark_orb_fix: bool = bool(getattr(layout, "public_inputs_v2", False)) and (
             os.environ.get("SPIRE_DISABLE_DARK_ORB_FIX", "").strip().lower() not in ("1", "true", "yes")
         )
@@ -612,7 +638,122 @@ class TacticalMech(nn.Module):
             self.global_in.weight.copy_(init["global_in.weight"])
             self.global_post.weight.copy_(init["global_post.weight"])
 
-    def extract_mech(
+    def map_dp_init(
+        self,
+        types: Tensor,
+        raw: Tensor,
+        edges: Tensor,
+        dest: Tensor,
+        B: int,
+        T: int,
+        shared: MechShared,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Initialize the 12-channel Map DAG DP state (returns dp, c_all, eu12, ev, bias, mult, lo, hi,
+        plus post-DP masks is_mn, t_is_mn_full, t_reach, has_curr_any, direct_from_curr)."""
+        with torch.no_grad():
+            dev = shared.dev
+            BT = shared.BT
+            M = shared.M
+            sink_b = shared.sink_b
+            sink_bt = shared.sink_bt
+            sink_b_rows = shared.sink_b_rows
+            sink_bt_rows = shared.sink_bt_rows
+            tok_ok = shared.tok_ok
+            b_tok = shared.b_tok
+
+            dp_dtype = torch.float16 if dev.type == "cuda" else torch.float32
+            is_mn = (types == int(Ent.MAP_NODE)) & tok_ok
+            mn_pt = torch.where(is_mn, raw[:, self._mn_type].long(), 0).clamp(0, self._n_mp_rows - 1)
+            mn_st = raw[:, self._mn_state]
+            mn_fl = raw[:, self._mn_flags]
+            mn_types = self._mp_type_tbl[mn_pt]  # (M, 5): [elite, rest, shop, unk, fight]
+            mn_is_qu = ((mn_fl & int(MapNodeFlag.QUEST)) != 0).to(dp_dtype).unsqueeze(1)
+            mn_is_rc = (mn_st == int(MapNodeState.REACHABLE)).to(dp_dtype).unsqueeze(1)
+            mn_is_cu_b = mn_st == int(MapNodeState.CURRENT)
+            mn_is_cu = mn_is_cu_b.to(dp_dtype).unsqueeze(1)
+
+            mn_pack = torch.cat(
+                [
+                    torch.ones((M, 1), device=dev, dtype=dp_dtype),
+                    mn_types[:, 0:4].to(dp_dtype),
+                    mn_is_qu,
+                    mn_types[:, 4:5].to(dp_dtype),
+                    mn_is_rc,
+                    mn_is_cu,
+                ],
+                dim=1,
+            )
+            mn_idx = torch.where(is_mn, dest, sink_bt_rows)
+            t_pack = torch.zeros((BT + 1 + sink_bt, 9), device=dev, dtype=dp_dtype)
+            t_pack.scatter_(0, mn_idx.unsqueeze(1).expand(-1, 9), mn_pack)
+            t_pack = t_pack[: BT + 1]
+
+            t_is_mn_full = t_pack[:, 0] > 0.5
+            t_is_mn_f = t_pack[:BT, 0]
+            t_is_mn = t_is_mn_full[:BT]
+            t_max_base = t_pack[:BT, 1:7]  # [elite, rest, shop, unk, quest, fight]
+            t_elite = t_pack[:BT, 1]
+            t_rest = t_pack[:BT, 2]
+            t_shop = t_pack[:BT, 3]
+            t_quest = t_pack[:BT, 5]
+            t_reach = t_pack[:, 7] > 0.5
+            t_curr = t_pack[:, 8] > 0.5
+
+            Ne = edges.shape[0]
+            sink_e = 2048 if dev.type == "cuda" else 1
+            erow = torch.arange(Ne, device=dev)
+            sink_e_rows = (BT + 1) + (erow & (sink_e - 1))
+            e0 = edges[:, 0]
+            e1 = edges[:, 1]
+            out_e = (edges[:, 2] == 0) & (e0 < BT) & (e1 < BT)
+            e0_c = e0.clamp(0, BT - 1)
+            e1_c = e1.clamp(0, BT - 1)
+            eu = torch.where(out_e, e0_c, sink_e_rows)
+            ev = torch.where(out_e, e1_c, BT)
+
+            has_curr_any = torch.zeros(B + sink_b, device=dev, dtype=torch.bool).scatter_(
+                0, torch.where(is_mn & mn_is_cu_b, b_tok, sink_b_rows), True
+            )[:B]
+            has_out_edge = torch.zeros(BT + 1 + sink_e, device=dev, dtype=torch.bool).scatter_(0, eu, True)[:BT]
+            is_dir_curr = out_e & t_curr[torch.where(out_e, e0_c, BT)]
+            direct_from_curr = torch.zeros(BT + 1 + sink_e, device=dev, dtype=torch.bool).scatter_(
+                0, torch.where(is_dir_curr, e1_c, sink_e_rows), True
+            )[: BT + 1]
+
+            BIG = 32.0
+            t_dist_tgt = torch.stack([t_elite, t_rest, t_shop, t_quest], dim=1) > 0.5
+            t_elite_b = t_elite > 0.5
+
+            dp = torch.zeros((BT + 1 + sink_e, 12), device=dev, dtype=dp_dtype)
+            dp[:BT, 0:6] = t_max_base
+            dp[:BT, 6] = t_rest
+            dp[:BT, 7] = torch.where(t_is_mn, BIG - t_elite, 0.0).to(dp_dtype)
+            dp[:BT, 8:12] = torch.where(t_dist_tgt, BIG, 0.0).to(dp_dtype)
+
+            mult = torch.empty((BT, 12), device=dev, dtype=dp_dtype)
+            bias = torch.empty((BT, 12), device=dev, dtype=dp_dtype)
+            lo = torch.zeros((BT, 12), device=dev, dtype=dp_dtype)
+            hi = torch.full((BT, 12), BIG, device=dev, dtype=dp_dtype)
+
+            mult[:, 0:6] = t_is_mn_f.unsqueeze(1)
+            bias[:, 0:6] = t_max_base
+            mult[:, 6] = (~t_elite_b).to(dp_dtype)
+            bias[:, 6] = t_rest
+            hi[:, 6] = 1.0
+            mult[:, 7] = (t_is_mn & has_out_edge).to(dp_dtype)
+            bias[:, 7] = torch.where(t_is_mn, torch.where(has_out_edge, -t_elite, BIG - t_elite), 0.0).to(dp_dtype)
+            lo[:, 7] = -BIG
+            mult[:, 8:12] = 1.0
+            bias[:, 8:12] = -1.0
+            lo[:, 8:12] = torch.where(t_dist_tgt, BIG, 0.0).to(dp_dtype)
+
+            eu12 = eu.unsqueeze(1).expand(-1, 12)
+            return (
+                dp, eu12, ev, bias, mult, lo, hi,
+                is_mn, t_is_mn_full, t_reach, has_curr_any, direct_from_curr,
+            )
+
+    def extract_raw_mech(
         self,
         types: Tensor,
         raw: Tensor,
@@ -624,9 +765,11 @@ class TacticalMech(nn.Module):
         out_dtype: torch.dtype,
         *,
         shared: MechShared | None = None,
-    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
-        """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
-        ``(ent_parts [sum=101/93], ent_weight (d, 101/93), g_feat (B, 48), g_pre_w (d, 48), g_post_w (d, 48))``."""
+        pre_map_dp: tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor] | None = None,
+        skip_map_dp: bool = False,
+        skip_options: bool = False,
+    ) -> tuple[list[Tensor], Tensor]:
+        """Pure no-grad feature extraction returning ``(ent_parts [sum=101/93], g_feat (B, 48))`` in ``out_dtype``."""
         with torch.no_grad():
             if shared is None:
                 shared = build_mech_shared(
@@ -834,164 +977,80 @@ class TacticalMech(nn.Module):
                 fc_g = torch.zeros((B, 6), device=dev, dtype=torch.float32)
 
             # ---- 3. Exact 16-Step GPU Map DAG Path DP (fused in-place fp16 on CUDA, spread edge sink) ----
-            dp_dtype = torch.float16 if dev.type == "cuda" else torch.float32
-            is_mn = (types == int(Ent.MAP_NODE)) & tok_ok
-            mn_pt = torch.where(is_mn, raw[:, self._mn_type].long(), 0).clamp(0, self._n_mp_rows - 1)
-            mn_st = raw[:, self._mn_state]
-            mn_fl = raw[:, self._mn_flags]
-            mn_types = self._mp_type_tbl[mn_pt]  # (M, 5): [elite, rest, shop, unk, fight]
-            mn_is_qu = ((mn_fl & int(MapNodeFlag.QUEST)) != 0).to(dp_dtype).unsqueeze(1)
-            mn_is_rc = (mn_st == int(MapNodeState.REACHABLE)).to(dp_dtype).unsqueeze(1)
-            mn_is_cu_b = mn_st == int(MapNodeState.CURRENT)
-            mn_is_cu = mn_is_cu_b.to(dp_dtype).unsqueeze(1)
+            if skip_map_dp:
+                map_dp_feats = torch.zeros((M, MAP_DP_DIM), device=dev, dtype=out_dtype)
+                map_g = torch.zeros((B, 4), device=dev, dtype=torch.float32)
+            else:
+                BIG = 32.0
+                if pre_map_dp is not None:
+                    is_mn, t_is_mn_full, t_reach, has_curr_any, direct_from_curr, dp = pre_map_dp
+                else:
+                    (
+                        dp, eu12, ev, bias, mult, lo, hi,
+                        is_mn, t_is_mn_full, t_reach, has_curr_any, direct_from_curr,
+                    ) = self.map_dp_init(types, raw, edges, dest, B, T, shared)
+                    for _ in range(MAP_DP_STEPS):
+                        dp = _tactical_map_dp_step(dp, eu12, ev, bias, mult, lo, hi)
 
-            # Pack [is_mn, elite, rest, shop, unk, quest, fight, reach, curr] so [1:7] is exact t_max_base!
-            mn_pack = torch.cat(
-                [
-                    torch.ones((M, 1), device=dev, dtype=dp_dtype),
-                    mn_types[:, 0:4].to(dp_dtype),
-                    mn_is_qu,
-                    mn_types[:, 4:5].to(dp_dtype),
-                    mn_is_rc,
-                    mn_is_cu,
-                ],
-                dim=1,
-            )
-            mn_idx = torch.where(is_mn, dest, sink_bt_rows)
-            t_pack = torch.zeros((BT + 1 + sink_bt, 9), device=dev, dtype=dp_dtype)
-            t_pack.scatter_(0, mn_idx.unsqueeze(1).expand(-1, 9), mn_pack)
-            t_pack = t_pack[: BT + 1]
+                ti = shared.tok_idx_read
+                dp_ti = dp.index_select(0, ti).float()
+                dp_max_el_ti = dp_ti[:, 0]
+                dp_max_re_ti = dp_ti[:, 1]
+                dp_max_sh_ti = dp_ti[:, 2]
+                dp_max_un_ti = dp_ti[:, 3]
+                dp_max_qu_ti = dp_ti[:, 4]
+                dp_max_fi_ti = dp_ti[:, 5]
+                dp_re_b4_ti = dp_ti[:, 6]
+                dp_min_el_ti = torch.where(t_is_mn_full[ti], BIG - dp_ti[:, 7], 0.0)
+                d_el_r = BIG - dp_ti[:, 8]
+                d_re_r = BIG - dp_ti[:, 9]
+                d_sh_r = BIG - dp_ti[:, 10]
+                d_qu_r = BIG - dp_ti[:, 11]
+                mn_reach_row = is_mn & t_reach[ti]
+                needs_flight_row = mn_reach_row & has_curr_any[b_tok] & (~direct_from_curr[ti])
+                d_el_ok = d_el_r < BIG - 0.5
+                d_re_ok = d_re_r < BIG - 0.5
+                d_sh_ok = d_sh_r < BIG - 0.5
+                d_qu_ok = d_qu_r < BIG - 0.5
+                map_dp_feats = (
+                    torch.stack(
+                        [
+                            (dp_max_el_ti * 0.25).clamp(0.0, 2.0),
+                            (dp_min_el_ti * 0.25).clamp(0.0, 2.0),
+                            (dp_max_re_ti * 0.25).clamp(0.0, 2.0),
+                            (dp_max_sh_ti * 0.25).clamp(0.0, 2.0),
+                            (dp_max_un_ti * 0.15).clamp(0.0, 2.0),
+                            (dp_max_qu_ti * 0.5).clamp(0.0, 2.0),
+                            (dp_max_fi_ti * 0.1).clamp(0.0, 2.0),
+                            torch.where(d_el_ok, d_el_r * 0.1, 0.0),
+                            d_el_ok.float(),
+                            torch.where(d_re_ok, d_re_r * 0.1, 0.0),
+                            d_re_ok.float(),
+                            torch.where(d_sh_ok, d_sh_r * 0.1, 0.0),
+                            torch.where(d_qu_ok, d_qu_r * 0.1, 0.0),
+                            d_qu_ok.float(),
+                            dp_re_b4_ti,
+                            needs_flight_row.float(),
+                        ],
+                        dim=1,
+                    )
+                    * is_mn.float().unsqueeze(-1)
+                ).to(out_dtype)
 
-            t_is_mn_full = t_pack[:, 0] > 0.5
-            t_is_mn_f = t_pack[:BT, 0]
-            t_is_mn = t_is_mn_full[:BT]
-            t_max_base = t_pack[:BT, 1:7]  # [elite, rest, shop, unk, quest, fight]
-            t_elite = t_pack[:BT, 1]
-            t_rest = t_pack[:BT, 2]
-            t_shop = t_pack[:BT, 3]
-            t_quest = t_pack[:BT, 5]
-            t_reach = t_pack[:, 7] > 0.5
-            t_curr = t_pack[:, 8] > 0.5
-
-            Ne = edges.shape[0]
-            sink_e = 2048 if dev.type == "cuda" else 1
-            erow = torch.arange(Ne, device=dev)
-            sink_e_rows = (BT + 1) + (erow & (sink_e - 1))
-            e0 = edges[:, 0]
-            e1 = edges[:, 1]
-            out_e = (edges[:, 2] == 0) & (e0 < BT) & (e1 < BT)
-            e0_c = e0.clamp(0, BT - 1)
-            e1_c = e1.clamp(0, BT - 1)
-            eu = torch.where(out_e, e0_c, sink_e_rows)
-            ev = torch.where(out_e, e1_c, BT)
-
-            # Non-atomic boolean scatters for WingedBoots flight & out-edge presence (zero contention)
-            has_curr_any = torch.zeros(B + sink_b, device=dev, dtype=torch.bool).scatter_(
-                0, torch.where(is_mn & mn_is_cu_b, b_tok, sink_b_rows), True
-            )[:B]
-            has_out_edge = torch.zeros(BT + 1 + sink_e, device=dev, dtype=torch.bool).scatter_(0, eu, True)[:BT]
-            is_dir_curr = out_e & t_curr[torch.where(out_e, e0_c, BT)]
-            direct_from_curr = torch.zeros(BT + 1 + sink_e, device=dev, dtype=torch.bool).scatter_(
-                0, torch.where(is_dir_curr, e1_c, sink_e_rows), True
-            )[: BT + 1]
-
-            # Exact 16-step DAG DP: all 12 integer channels in [-32, 32] (bit-exact in fp16) fused into
-            # one in-place ping-pong scatter_reduce_ + mul_/add_/clamp_ per step (zero torch.cat!).
-            BIG = 32.0
-            t_dist_tgt = torch.stack([t_elite, t_rest, t_shop, t_quest], dim=1) > 0.5
-            t_elite_b = t_elite > 0.5
-
-            dp = torch.zeros((BT + 1 + sink_e, 12), device=dev, dtype=dp_dtype)
-            dp[:BT, 0:6] = t_max_base
-            dp[:BT, 6] = t_rest
-            dp[:BT, 7] = torch.where(t_is_mn, BIG - t_elite, 0.0).to(dp_dtype)
-            dp[:BT, 8:12] = torch.where(t_dist_tgt, BIG, 0.0).to(dp_dtype)
-
-            mult = torch.empty((BT, 12), device=dev, dtype=dp_dtype)
-            bias = torch.empty((BT, 12), device=dev, dtype=dp_dtype)
-            lo = torch.zeros((BT, 12), device=dev, dtype=dp_dtype)
-            hi = torch.full((BT, 12), BIG, device=dev, dtype=dp_dtype)
-
-            mult[:, 0:6] = t_is_mn_f.unsqueeze(1)
-            bias[:, 0:6] = t_max_base
-            mult[:, 6] = (~t_elite_b).to(dp_dtype)
-            bias[:, 6] = t_rest
-            hi[:, 6] = 1.0
-            mult[:, 7] = (t_is_mn & has_out_edge).to(dp_dtype)
-            bias[:, 7] = torch.where(t_is_mn, torch.where(has_out_edge, -t_elite, BIG - t_elite), 0.0).to(dp_dtype)
-            lo[:, 7] = -BIG
-            mult[:, 8:12] = 1.0
-            bias[:, 8:12] = -1.0
-            lo[:, 8:12] = torch.where(t_dist_tgt, BIG, 0.0).to(dp_dtype)
-
-            eu12 = eu.unsqueeze(1).expand(-1, 12)
-            c_all = torch.zeros_like(dp)
-            for _ in range(MAP_DP_STEPS):
-                c_all[:BT].zero_()
-                c_all.scatter_reduce_(0, eu12, dp.index_select(0, ev), reduce="amax", include_self=True)
-                torch.addcmul(bias, c_all[:BT], mult, out=c_all[:BT])
-                c_all[:BT].clamp_(lo, hi)
-                dp, c_all = c_all, dp
-
-            ti = shared.tok_idx_read
-            dp_ti = dp.index_select(0, ti).float()
-            dp_max_el_ti = dp_ti[:, 0]
-            dp_max_re_ti = dp_ti[:, 1]
-            dp_max_sh_ti = dp_ti[:, 2]
-            dp_max_un_ti = dp_ti[:, 3]
-            dp_max_qu_ti = dp_ti[:, 4]
-            dp_max_fi_ti = dp_ti[:, 5]
-            dp_re_b4_ti = dp_ti[:, 6]
-            dp_min_el_ti = torch.where(t_is_mn_full[ti], BIG - dp_ti[:, 7], 0.0)
-            d_el_r = BIG - dp_ti[:, 8]
-            d_re_r = BIG - dp_ti[:, 9]
-            d_sh_r = BIG - dp_ti[:, 10]
-            d_qu_r = BIG - dp_ti[:, 11]
-            mn_reach_row = is_mn & t_reach[ti]
-            needs_flight_row = mn_reach_row & has_curr_any[b_tok] & (~direct_from_curr[ti])
-            d_el_ok = d_el_r < BIG - 0.5
-            d_re_ok = d_re_r < BIG - 0.5
-            d_sh_ok = d_sh_r < BIG - 0.5
-            d_qu_ok = d_qu_r < BIG - 0.5
-            map_dp_feats = (
-                torch.stack(
+                # Pool all 4 map summary globals in ONE spread-sink scatter_reduce!
+                map_g_vals = torch.stack(
                     [
                         (dp_max_el_ti * 0.25).clamp(0.0, 2.0),
-                        (dp_min_el_ti * 0.25).clamp(0.0, 2.0),
                         (dp_max_re_ti * 0.25).clamp(0.0, 2.0),
-                        (dp_max_sh_ti * 0.25).clamp(0.0, 2.0),
-                        (dp_max_un_ti * 0.15).clamp(0.0, 2.0),
-                        (dp_max_qu_ti * 0.5).clamp(0.0, 2.0),
-                        (dp_max_fi_ti * 0.1).clamp(0.0, 2.0),
-                        torch.where(d_el_ok, d_el_r * 0.1, 0.0),
-                        d_el_ok.float(),
-                        torch.where(d_re_ok, d_re_r * 0.1, 0.0),
-                        d_re_ok.float(),
-                        torch.where(d_sh_ok, d_sh_r * 0.1, 0.0),
-                        torch.where(d_qu_ok, d_qu_r * 0.1, 0.0),
                         d_qu_ok.float(),
-                        dp_re_b4_ti,
                         needs_flight_row.float(),
                     ],
                     dim=1,
                 )
-                * is_mn.float().unsqueeze(-1)
-            )
-
-            # Pool all 4 map summary globals in ONE spread-sink scatter_reduce!
-            map_g_vals = torch.stack(
-                [
-                    (dp_max_el_ti * 0.25).clamp(0.0, 2.0),
-                    (dp_max_re_ti * 0.25).clamp(0.0, 2.0),
-                    d_qu_ok.float(),
-                    needs_flight_row.float(),
-                ],
-                dim=1,
-            )
-            map_g_idx = torch.where(mn_reach_row, b_tok, sink_b_rows).unsqueeze(1).expand(-1, 4)
-            map_g = torch.zeros((B + sink_b, 4), device=dev, dtype=torch.float32).scatter_reduce(
-                0, map_g_idx, map_g_vals, reduce="amax", include_self=True
-            )[:B]
+                map_g_idx = torch.where(mn_reach_row, b_tok, sink_b_rows).unsqueeze(1).expand(-1, 4)
+                map_g = torch.zeros((B + sink_b, 4), device=dev, dtype=torch.float32).scatter_reduce(
+                    0, map_g_idx, map_g_vals, reduce="amax", include_self=True
+                )[:B]
 
             # ---- 4. Relics, Potions, Orbs, Cards -> Shop/Event + 5-Class Globals ----
             is_rel_own = shared.is_rel_own
@@ -1016,38 +1075,42 @@ class TacticalMech(nn.Module):
             )[:B].float()
 
             # Ent.OPTION: EventOptionMech (20) + Shop Budget (8) (cast tiny table to out_dtype BEFORE gather!)
-            is_opt = (types == int(Ent.OPTION)) & tok_ok
-            opt_kind = raw[:, self._opt_kind]
-            opt_fl = raw[:, self._opt_flags]
-            opt_price = raw[:, self._opt_price].float()
-            is_ev_opt = is_opt & (opt_kind == int(OptionKind.EVENT_OPTION))
-            ev_id = torch.where(is_ev_opt, raw[:, self._opt_key].long() - self._event_opt_off, 0).clamp(
-                0, self.n_event_opt_rows - 1
-            )
-            ev_feats_dt = self.event_opt_mech.to(out_dtype)[ev_id] * is_ev_opt.to(out_dtype).unsqueeze(-1)  # (M, 20)
-
-            is_sh_opt = is_opt & (opt_kind == int(OptionKind.SHOP_ENTRY)) & (opt_price >= 0.0)
-            opt_gold = seat_gold[b_tok]
-            rem_gold = (opt_gold - opt_price).clamp_min(0.0)
-            can_aff = is_sh_opt & (opt_gold >= opt_price) & ((opt_fl & int(OptionFlag.STOCKED)) != 0)
-            is_sh_opt_f = is_sh_opt.float()
-            shop_feats_dt = (
-                torch.stack(
-                    [
-                        is_sh_opt_f,
-                        can_aff.float(),
-                        torch.where(can_aff, _symlog(rem_gold), 0.0),
-                        torch.where(is_sh_opt, (opt_price / opt_gold.clamp_min(1.0)).clamp(0.0, 2.0), 0.0),
-                        (can_aff & (rem_gold >= 75.0)).float(),
-                        (is_sh_opt & ((opt_fl & int(OptionFlag.ON_SALE)) != 0)).float(),
-                        is_sh_opt_f * maw_bank_active_b[b_tok],
-                        is_sh_opt_f * foul_usable_b[b_tok],
-                    ],
-                    dim=1,
+            if skip_options:
+                ev_feats_dt = torch.zeros((M, N_EVENT_MECH), device=dev, dtype=out_dtype)
+                shop_feats_dt = torch.zeros((M, 8), device=dev, dtype=out_dtype)
+            else:
+                is_opt = (types == int(Ent.OPTION)) & tok_ok
+                opt_kind = raw[:, self._opt_kind]
+                opt_fl = raw[:, self._opt_flags]
+                opt_price = raw[:, self._opt_price].float()
+                is_ev_opt = is_opt & (opt_kind == int(OptionKind.EVENT_OPTION))
+                ev_id = torch.where(is_ev_opt, raw[:, self._opt_key].long() - self._event_opt_off, 0).clamp(
+                    0, self.n_event_opt_rows - 1
                 )
-                .to(out_dtype)
-                * is_opt.to(out_dtype).unsqueeze(-1)
-            )
+                ev_feats_dt = self.event_opt_mech.to(out_dtype)[ev_id] * is_ev_opt.to(out_dtype).unsqueeze(-1)  # (M, 20)
+
+                is_sh_opt = is_opt & (opt_kind == int(OptionKind.SHOP_ENTRY)) & (opt_price >= 0.0)
+                opt_gold = seat_gold[b_tok]
+                rem_gold = (opt_gold - opt_price).clamp_min(0.0)
+                can_aff = is_sh_opt & (opt_gold >= opt_price) & ((opt_fl & int(OptionFlag.STOCKED)) != 0)
+                is_sh_opt_f = is_sh_opt.float()
+                shop_feats_dt = (
+                    torch.stack(
+                        [
+                            is_sh_opt_f,
+                            can_aff.float(),
+                            torch.where(can_aff, _symlog(rem_gold), 0.0),
+                            torch.where(is_sh_opt, (opt_price / opt_gold.clamp_min(1.0)).clamp(0.0, 2.0), 0.0),
+                            (can_aff & (rem_gold >= 75.0)).float(),
+                            (is_sh_opt & ((opt_fl & int(OptionFlag.ON_SALE)) != 0)).float(),
+                            is_sh_opt_f * maw_bank_active_b[b_tok],
+                            is_sh_opt_f * foul_usable_b[b_tok],
+                        ],
+                        dim=1,
+                    )
+                    .to(out_dtype)
+                    * is_opt.to(out_dtype).unsqueeze(-1)
+                )
 
             # Expanded Defect Orbs from shared orb_b!
             orb_b = shared.orb_b
@@ -1135,7 +1198,10 @@ class TacticalMech(nn.Module):
             ]
             if fc_feats is not None:
                 ent_parts.append(fc_feats.to(out_dtype))
+        return ent_parts, global_feat
 
+    def mech_weights(self, out_dtype: torch.dtype) -> tuple[Tensor, Tensor, Tensor]:
+        """Return folded differentiable effective weights ``(ent_weight, g_pre_w, g_post_w)``."""
         w_pw = self.power_in.weight.to(out_dtype)
         w_pw_emb = F.linear(w_pw[:, N_POWER_MECH + 6 :], self.pw_amt_emb.weight.to(out_dtype))  # (d, 23)
         w_parts = [
@@ -1147,7 +1213,31 @@ class TacticalMech(nn.Module):
         if self._has_forecast:
             w_parts.append(self.forecast_fix_in.weight.to(out_dtype))
         ent_w = torch.cat(w_parts, dim=1)
-        return ent_parts, ent_w, global_feat, self.global_in.weight.to(out_dtype), self.global_post.weight.to(out_dtype)
+        return ent_w, self.global_in.weight.to(out_dtype), self.global_post.weight.to(out_dtype)
+
+    def extract_mech(
+        self,
+        types: Tensor,
+        raw: Tensor,
+        rel: Tensor,
+        edges: Tensor,
+        dest: Tensor,
+        B: int,
+        T: int,
+        out_dtype: torch.dtype,
+        *,
+        shared: MechShared | None = None,
+        skip_map_dp: bool = False,
+        skip_options: bool = False,
+    ) -> tuple[list[Tensor], Tensor, Tensor, Tensor, Tensor]:
+        """Return flat list of folded no-grad feature parts and differentiable effective weights for fused GEMM:
+        ``(ent_parts [sum=101/93], ent_weight (d, 101/93), g_feat (B, 48), g_pre_w (d, 48), g_post_w (d, 48))``."""
+        ent_parts, global_feat = self.extract_raw_mech(
+            types, raw, rel, edges, dest, B, T, out_dtype,
+            shared=shared, skip_map_dp=skip_map_dp, skip_options=skip_options,
+        )
+        ent_w, g_pre_w, g_post_w = self.mech_weights(out_dtype)
+        return ent_parts, ent_w, global_feat, g_pre_w, g_post_w
 
     def forward(
         self,

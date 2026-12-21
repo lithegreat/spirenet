@@ -21,13 +21,16 @@
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
 #include <numpy/arrayobject.h> /* concat_into reads ndarray data pointers directly (headers only) */
 
-#define NATIVE_VERSION 9
+#define NATIVE_VERSION 12
 #define N_TABLES 16 /* v1 tables (references name only these) */
-#define N_TAB 28    /* + FORECAST (16), calc TURN FOE ROUTE (17-19), AHEAD (20), STRUCT_REF (21), PUB_V2 (22-27) */
-#define N_SEG 27 /* token tables (10) + kids (POWERS..SREF PRUN PCMETA PFOE PCREX PMNO PPM = 15) + VARS + ACTIONS */
-#define N_KID_END 25 /* segments [10, 25) are kids */
+#define N_TAB 35    /* + FORECAST(16), calc(17-19), AHEAD(20), SREF(21), PUB_V2(22-27), CALC5(28-30), CALC6(31-32), CALC6R6(33-34) */
+#define N_SEG 34    /* token tables (10) + kids (22) + VARS + ACTIONS */
+#define N_KID_END 32 /* segments [10, 32) are kids */
 #define N_CALC 3
 #define N_PUB_V2 6
+#define N_CALC5 3
+#define N_CALC6 2
+#define N_CALC6R6 2
 #define N_AH_PAIRS 10 /* AHEAD: ROUTE columns with a MIN and a MAX slot */
 #define N_AH_TYPES 6  /* AHEAD: room types counted in slots 1-6 */
 #define N_AH_MAX 32   /* AHEAD slots fit the record width */
@@ -83,6 +86,26 @@ enum {
     NP_PUB_NCOLS = NP_WIRE_PUB_V2 + N_PUB_V2,
     NP_PUB_MAX_ROWS = NP_PUB_NCOLS + N_PUB_V2,
     NP_PCM_OT = NP_PUB_MAX_ROWS + N_PUB_V2, NP_PCM_OR, NP_PFOE_OR, NP_PCREX_OR, NP_PMNO_OR,
+    /* version 10 (Calc5): opt-in Tables 27-29 (POT_CALC, CARD_X_CALC, FOE_CALC5) + GLOBAL[62..63] */
+    NP_CALC5, NP_T_CALC5,
+    NP_WIRE_CALC5 = NP_T_CALC5 + N_CALC5,
+    NP_CALC5_NCOLS = NP_WIRE_CALC5 + N_CALC5,
+    NP_CALC5_MAX_ROWS = NP_CALC5_NCOLS + N_CALC5,
+    NP_PC_OPR = NP_CALC5_MAX_ROWS + N_CALC5, NP_PC_BTR, NP_PC_FLAGS, NP_D_PC_FLO, NP_D_PC_FHI,
+    NP_CX_OCR, NP_CX_BFR, NP_FC5_OR,
+    NP_G_ACT_DOM, NP_G_ACT_DOM_FLAGS, NP_D_ACT_DOM, NP_D_ACT_DOM_FLAGS,
+    /* version 11 (Calc6): opt-in Tables 30-31 (FOE_CALC6, TURN_CALC6) */
+    NP_CALC6, NP_T_CALC6,
+    NP_WIRE_CALC6 = NP_T_CALC6 + N_CALC6,
+    NP_CALC6_NCOLS = NP_WIRE_CALC6 + N_CALC6,
+    NP_CALC6_MAX_ROWS = NP_CALC6_NCOLS + N_CALC6,
+    NP_FC6_OR = NP_CALC6_MAX_ROWS + N_CALC6, NP_FC6_FLAGS, NP_D_FC6_FLO, NP_D_FC6_FHI, NP_TC6_OR,
+    /* version 12 (Calc6r6): opt-in Tables 32-33 (CALC6R6_RUN, FOE_CALC6R6) */
+    NP_CALC6R6, NP_T_CALC6R6,
+    NP_WIRE_CALC6R6 = NP_T_CALC6R6 + N_CALC6R6,
+    NP_CALC6R6_NCOLS = NP_WIRE_CALC6R6 + N_CALC6R6,
+    NP_CALC6R6_MAX_ROWS = NP_CALC6R6_NCOLS + N_CALC6R6,
+    NP_F66_OR = NP_CALC6R6_MAX_ROWS + N_CALC6R6,
     NP__END
 };
 
@@ -141,27 +164,11 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
     int64_t base_ntab =
         N_TABLES + (P[NP_FORECAST] ? 1 : 0) + (P[NP_CALC] ? N_CALC : 0) + (P[NP_HIDDEN] ? 1 : 0);
     int64_t hdr_ntab = W[fb + P[NP_H_N_TABLES]];
-    int64_t diff = hdr_ntab - base_ntab;
-    int has_sr = 0, n_pv2 = 0;
-    if (diff == 0) {
-        /* neither STRUCT_REF nor PUB_V2 */
-    } else if (diff == 1 && P[NP_STRUCTURED_OBS]) {
-        has_sr = 1;
-    } else if (diff == 4 && P[NP_PUBLIC_INPUTS_V2]) {
-        n_pv2 = 4;
-    } else if (diff == 5 && P[NP_STRUCTURED_OBS] && P[NP_PUBLIC_INPUTS_V2]) {
-        has_sr = 1;
-        n_pv2 = 4;
-    } else if (diff == 6 && P[NP_PUBLIC_INPUTS_V2]) {
-        n_pv2 = 6;
-    } else if (diff == 7 && P[NP_STRUCTURED_OBS] && P[NP_PUBLIC_INPUTS_V2]) {
-        has_sr = 1;
-        n_pv2 = 6;
-    } else {
+    int64_t rem = hdr_ntab - base_ntab;
+    if (rem < 0) {
         PyErr_Format(PyExc_AssertionError,
-                     "frame has N_TABLES %d, tokenizer.forecast=%d calc=%d allow_hidden=%d structured_obs=%d public_inputs_v2=%d",
-                     (int)hdr_ntab, (int)P[NP_FORECAST], (int)P[NP_CALC], (int)P[NP_HIDDEN],
-                     (int)P[NP_STRUCTURED_OBS], (int)P[NP_PUBLIC_INPUTS_V2]);
+                     "frame has N_TABLES %d < base %d",
+                     (int)hdr_ntab, (int)base_ntab);
         return -1;
     }
     const int32_t *d = W + fb + P[NP_DIR_W0];
@@ -218,42 +225,31 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
             o[tc] = fb + off;
             x0 = off + rows * nc;
         }
-        if (!has_sr && !n_pv2 && !P[NP_HIDDEN] && x0 != len) {
-            PyErr_SetString(PyExc_ValueError, "calc trailer chain does not end at the frame end");
-            return -1;
-        }
     }
     const int64_t tsr = P[NP_T_SREF];
     n[tsr] = 0;
     o[tsr] = fb;
-    if (has_sr) {
+    if (P[NP_STRUCTURED_OBS] && rem >= 1 && x0 + P[NP_DIR_STRIDE] <= len &&
+        W[fb + x0] == P[NP_WIRE_SREF] && W[fb + x0 + 2] == P[NP_SR_NCOLS]) {
         const int64_t nc = P[NP_SR_NCOLS];
-        if (x0 + P[NP_DIR_STRIDE] > len) {
-            PyErr_SetString(PyExc_ValueError, "STRUCT_REF entry beyond the frame");
-            return -1;
-        }
         const int32_t *e = W + fb + x0;
         int64_t rows = e[1], off = e[3] >> 2;
-        if (e[0] != P[NP_WIRE_SREF] || e[2] != nc || rows < 0 || rows > P[NP_SR_MAX_ROWS] ||
-            off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
+        if (rows < 0 || rows > P[NP_SR_MAX_ROWS] || off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
             PyErr_SetString(PyExc_ValueError, "STRUCT_REF entry of a frame is malformed or out of bounds");
             return -1;
         }
         n[tsr] = rows;
         o[tsr] = fb + off;
         x0 = off + rows * nc;
-        if (!n_pv2 && !P[NP_HIDDEN] && x0 != len) {
-            PyErr_SetString(PyExc_ValueError, "STRUCT_REF trailer chain does not end at the frame end");
-            return -1;
-        }
+        rem -= 1;
     }
     for (int k = 0; k < N_PUB_V2; k++) {
         const int64_t tp = P[NP_T_PUB_V2 + k];
         n[tp] = 0;
         o[tp] = fb;
     }
-    if (n_pv2 > 0) {
-        for (int k = 0; k < n_pv2; k++) {
+    if (P[NP_PUBLIC_INPUTS_V2] && rem >= 4 && x0 + P[NP_DIR_STRIDE] <= len && W[fb + x0] == P[NP_WIRE_PUB_V2 + 0]) {
+        for (int k = 0; k < 4; k++) {
             const int64_t tp = P[NP_T_PUB_V2 + k], nc = P[NP_PUB_NCOLS + k], cap = P[NP_PUB_MAX_ROWS + k];
             if (x0 + P[NP_DIR_STRIDE] > len) {
                 PyErr_SetString(PyExc_ValueError, "public_inputs_v2 entry beyond the frame");
@@ -270,10 +266,109 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
             o[tp] = fb + off;
             x0 = off + rows * nc;
         }
-        if (!P[NP_HIDDEN] && x0 != len) {
-            PyErr_SetString(PyExc_ValueError, "public_inputs_v2 trailer chain does not end at the frame end");
-            return -1;
+        rem -= 4;
+        if (rem >= 2 && x0 + P[NP_DIR_STRIDE] <= len && W[fb + x0] == P[NP_WIRE_PUB_V2 + 4]) {
+            for (int k = 4; k < 6; k++) {
+                const int64_t tp = P[NP_T_PUB_V2 + k], nc = P[NP_PUB_NCOLS + k], cap = P[NP_PUB_MAX_ROWS + k];
+                if (x0 + P[NP_DIR_STRIDE] > len) {
+                    PyErr_SetString(PyExc_ValueError, "public_inputs_v2(5-6) entry beyond the frame");
+                    return -1;
+                }
+                const int32_t *e = W + fb + x0;
+                int64_t rows = e[1], off = e[3] >> 2;
+                if (e[0] != P[NP_WIRE_PUB_V2 + k] || e[2] != nc || rows < 0 || rows > cap ||
+                    off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
+                    PyErr_SetString(PyExc_ValueError, "public_inputs_v2(5-6) entry malformed");
+                    return -1;
+                }
+                n[tp] = rows;
+                o[tp] = fb + off;
+                x0 = off + rows * nc;
+            }
+            rem -= 2;
         }
+    }
+    for (int k = 0; k < N_CALC5; k++) {
+        const int64_t tc5 = P[NP_T_CALC5 + k];
+        n[tc5] = 0;
+        o[tc5] = fb;
+    }
+    if (P[NP_CALC5] && rem >= N_CALC5 && x0 + P[NP_DIR_STRIDE] <= len && W[fb + x0] == P[NP_WIRE_CALC5 + 0]) {
+        for (int k = 0; k < N_CALC5; k++) {
+            const int64_t tc5 = P[NP_T_CALC5 + k], nc = P[NP_CALC5_NCOLS + k], cap = P[NP_CALC5_MAX_ROWS + k];
+            if (x0 + P[NP_DIR_STRIDE] > len) {
+                PyErr_SetString(PyExc_ValueError, "calc5 entry beyond the frame");
+                return -1;
+            }
+            const int32_t *e = W + fb + x0;
+            int64_t rows = e[1], off = e[3] >> 2;
+            if (e[0] != P[NP_WIRE_CALC5 + k] || e[2] != nc || rows < 0 || rows > cap ||
+                off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
+                PyErr_SetString(PyExc_ValueError, "calc5 entry malformed or out of bounds");
+                return -1;
+            }
+            n[tc5] = rows;
+            o[tc5] = fb + off;
+            x0 = off + rows * nc;
+        }
+        rem -= N_CALC5;
+    }
+    for (int k = 0; k < N_CALC6; k++) {
+        const int64_t tc6 = P[NP_T_CALC6 + k];
+        n[tc6] = 0;
+        o[tc6] = fb;
+    }
+    if (P[NP_CALC6] && rem >= N_CALC6 && x0 + P[NP_DIR_STRIDE] <= len && W[fb + x0] == P[NP_WIRE_CALC6 + 0]) {
+        for (int k = 0; k < N_CALC6; k++) {
+            const int64_t tc6 = P[NP_T_CALC6 + k], nc = P[NP_CALC6_NCOLS + k], cap = P[NP_CALC6_MAX_ROWS + k];
+            if (x0 + P[NP_DIR_STRIDE] > len) {
+                PyErr_SetString(PyExc_ValueError, "calc6 entry beyond the frame");
+                return -1;
+            }
+            const int32_t *e = W + fb + x0;
+            int64_t rows = e[1], off = e[3] >> 2;
+            if (e[0] != P[NP_WIRE_CALC6 + k] || e[2] != nc || rows < 0 || rows > cap ||
+                off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
+                PyErr_SetString(PyExc_ValueError, "calc6 entry malformed or out of bounds");
+                return -1;
+            }
+            n[tc6] = rows;
+            o[tc6] = fb + off;
+            x0 = off + rows * nc;
+        }
+        rem -= N_CALC6;
+    }
+    for (int k = 0; k < N_CALC6R6; k++) {
+        const int64_t tc66 = P[NP_T_CALC6R6 + k];
+        n[tc66] = 0;
+        o[tc66] = fb;
+    }
+    if (P[NP_CALC6R6] && rem >= N_CALC6R6 && x0 + P[NP_DIR_STRIDE] <= len && W[fb + x0] == P[NP_WIRE_CALC6R6 + 0]) {
+        for (int k = 0; k < N_CALC6R6; k++) {
+            const int64_t tc66 = P[NP_T_CALC6R6 + k], nc = P[NP_CALC6R6_NCOLS + k], cap = P[NP_CALC6R6_MAX_ROWS + k];
+            if (x0 + P[NP_DIR_STRIDE] > len) {
+                PyErr_SetString(PyExc_ValueError, "calc6r6 entry beyond the frame");
+                return -1;
+            }
+            const int32_t *e = W + fb + x0;
+            int64_t rows = e[1], off = e[3] >> 2;
+            if (e[0] != P[NP_WIRE_CALC6R6 + k] || e[2] != nc || rows < 0 || rows > cap ||
+                off != x0 + P[NP_DIR_STRIDE] || off + rows * nc > len) {
+                PyErr_SetString(PyExc_ValueError, "calc6r6 entry malformed or out of bounds");
+                return -1;
+            }
+            n[tc66] = rows;
+            o[tc66] = fb + off;
+            x0 = off + rows * nc;
+        }
+        rem -= N_CALC6R6;
+    }
+    if (rem != 0) {
+        PyErr_Format(PyExc_AssertionError,
+                     "frame has N_TABLES %d (%d unconsumed trailers) for forecast=%d calc=%d hidden=%d sr=%d pv2=%d c5=%d c6=%d c6r6=%d",
+                     (int)hdr_ntab, (int)rem, (int)P[NP_FORECAST], (int)P[NP_CALC], (int)P[NP_HIDDEN],
+                     (int)P[NP_STRUCTURED_OBS], (int)P[NP_PUBLIC_INPUTS_V2], (int)P[NP_CALC5], (int)P[NP_CALC6], (int)P[NP_CALC6R6]);
+        return -1;
     }
     if (P[NP_HIDDEN]) { /* HDRAW closes the chain; only its entry is checked (the rows are not the tokenizer's) */
         if (x0 + P[NP_DIR_STRIDE] > len) {
@@ -287,6 +382,9 @@ static int frame_dir(const int32_t *W, int64_t nW, int64_t fb, int64_t len, cons
             PyErr_SetString(PyExc_ValueError, "HDRAW entry of a frame is malformed or does not end the frame");
             return -1;
         }
+    } else if (x0 != len) {
+        PyErr_SetString(PyExc_ValueError, "trailer chain does not end at the frame end");
+        return -1;
     }
     return 0;
 }
@@ -568,6 +666,10 @@ static PyObject *encode_fill(PyObject *self, PyObject *args) {
                 const int64_t *pc = prog + e * width;
                 for (int64_t j = 0; j < progn[e]; j++) rr0[j] = sat16(g[pc[j]]);
                 rr0[P[NP_D_KIND_SUB]] = sat16((int64_t)g[P[NP_G_KIND]] * 16 + clip64(g[P[NP_G_SUB]], 0, 15));
+                if (P[NP_CALC5]) {
+                    rr0[P[NP_D_ACT_DOM]] = sat16(g[P[NP_G_ACT_DOM]]);
+                    rr0[P[NP_D_ACT_DOM_FLAGS]] = sat16(g[P[NP_G_ACT_DOM_FLAGS]]);
+                }
                 e = P[NP_ENT_DECISION];
                 pc = prog + e * width;
                 int16_t *rd = rr0 + width;
@@ -758,6 +860,86 @@ static PyObject *encode_fill(PyObject *self, PyObject *args) {
             if (P[NP_PUBLIC_INPUTS_V2]) {
                 int64_t tp = P[NP_T_PUB_V2 + 5], b0 = base[tp], nr = n[tp];
                 for (int64_t r = 0; r < nr; r++) rl0[(b0 + r) * 3] = 0;
+            }
+            /* Calc5 (Tables 27-29): POT_CALC, CARD_X_CALC, FOE_CALC5 */
+            if (P[NP_CALC5]) {
+                /* Table 27: POT_CALC -> owner POTIONS[OPR], rel1 CREATURES[BTR], flags_lo/hi */
+                {
+                    int64_t tp = P[NP_T_CALC5 + 0], nc = P[NP_NCOLS + tp], b0 = base[tp], nr = n[tp];
+                    int64_t bp = base[T_POTIONS], np_ = n[T_POTIONS];
+                    int64_t dlo = P[NP_D_PC_FLO], dhi = P[NP_D_PC_FHI];
+                    const int32_t *c = W + o[tp];
+                    for (int64_t r = 0; r < nr; r++, c += nc) {
+                        int64_t opr = c[P[NP_PC_OPR]], btr = c[P[NP_PC_BTR]];
+                        uint32_t fl = (uint32_t)c[P[NP_PC_FLAGS]];
+                        int16_t *rr = rr0 + (b0 + r) * width;
+                        rr[dlo] = (int16_t)(fl & 0x7FFFu);
+                        rr[dhi] = (int16_t)((fl >> 15) & 0x7FFFu);
+                        rl0[(b0 + r) * 3 + 0] = wrap16((opr >= 0 && opr < np_) ? bp + opr : -1);
+                        rl0[(b0 + r) * 3 + 1] = wrap16((btr >= 0 && btr < ncre) ? bcr + btr : -1);
+                    }
+                }
+                /* Table 28: CARD_X_CALC -> owner CARDS[OCR], rel1 CREATURES[BFR] */
+                {
+                    int64_t tp = P[NP_T_CALC5 + 1], nc = P[NP_NCOLS + tp], b0 = base[tp], nr = n[tp];
+                    int64_t bc = base[T_CARDS], nca_ = n[T_CARDS];
+                    const int32_t *c = W + o[tp];
+                    for (int64_t r = 0; r < nr; r++, c += nc) {
+                        int64_t ocr = c[P[NP_CX_OCR]], bfr = c[P[NP_CX_BFR]];
+                        rl0[(b0 + r) * 3 + 0] = wrap16((ocr >= 0 && ocr < nca_) ? bc + ocr : -1);
+                        rl0[(b0 + r) * 3 + 1] = wrap16((bfr >= 0 && bfr < ncre) ? bcr + bfr : -1);
+                    }
+                }
+                /* Table 29: FOE_CALC5 -> owner CREATURES[FC5_OR] */
+                {
+                    int64_t tp = P[NP_T_CALC5 + 2], nc = P[NP_NCOLS + tp], b0 = base[tp], nr = n[tp];
+                    const int32_t *c = W + o[tp];
+                    for (int64_t r = 0; r < nr; r++, c += nc) {
+                        int64_t orow = c[P[NP_FC5_OR]];
+                        rl0[(b0 + r) * 3 + 0] = wrap16((orow >= 0 && orow < ncre) ? bcr + orow : -1);
+                    }
+                }
+            }
+            /* Calc6 (Tables 30-31): FOE_CALC6, TURN_CALC6 */
+            if (P[NP_CALC6]) {
+                /* Table 30: FOE_CALC6 -> owner CREATURES[FC6_OR], flags_lo/hi */
+                {
+                    int64_t tp = P[NP_T_CALC6 + 0], nc = P[NP_NCOLS + tp], b0 = base[tp], nr = n[tp];
+                    int64_t dlo = P[NP_D_FC6_FLO], dhi = P[NP_D_FC6_FHI];
+                    const int32_t *c = W + o[tp];
+                    for (int64_t r = 0; r < nr; r++, c += nc) {
+                        int64_t orow = c[P[NP_FC6_OR]];
+                        uint32_t fl = (uint32_t)c[P[NP_FC6_FLAGS]];
+                        int16_t *rr = rr0 + (b0 + r) * width;
+                        rr[dlo] = (int16_t)(fl & 0x7FFFu);
+                        rr[dhi] = (int16_t)((fl >> 15) & 0x7FFFu);
+                        rl0[(b0 + r) * 3 + 0] = wrap16((orow >= 0 && orow < ncre) ? bcr + orow : -1);
+                    }
+                }
+                /* Table 31: TURN_CALC6 -> owner CREATURES[TC6_OR] */
+                {
+                    int64_t tp = P[NP_T_CALC6 + 1], nc = P[NP_NCOLS + tp], b0 = base[tp], nr = n[tp];
+                    const int32_t *c = W + o[tp];
+                    for (int64_t r = 0; r < nr; r++, c += nc) {
+                        int64_t orow = c[P[NP_TC6_OR]];
+                        rl0[(b0 + r) * 3 + 0] = wrap16((orow >= 0 && orow < ncre) ? bcr + orow : -1);
+                    }
+                }
+            }
+            /* Calc6r6 (Tables 32-33): CALC6R6_RUN, FOE_CALC6R6 */
+            if (P[NP_CALC6R6]) {
+                {
+                    int64_t tp = P[NP_T_CALC6R6 + 0], b0 = base[tp], nr = n[tp];
+                    for (int64_t r = 0; r < nr; r++) rl0[(b0 + r) * 3 + 0] = 0;
+                }
+                {
+                    int64_t tp = P[NP_T_CALC6R6 + 1], nc = P[NP_NCOLS + tp], b0 = base[tp], nr = n[tp];
+                    const int32_t *c = W + o[tp];
+                    for (int64_t r = 0; r < nr; r++, c += nc) {
+                        int64_t orow = c[P[NP_F66_OR]];
+                        rl0[(b0 + r) * 3 + 0] = wrap16((orow >= 0 && orow < ncre) ? bcr + orow : -1);
+                    }
+                }
             }
             /* REFS */
             {

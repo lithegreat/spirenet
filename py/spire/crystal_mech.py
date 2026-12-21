@@ -498,6 +498,19 @@ class CrystalMechModule(nn.Module):
 
             return cell_feat, act_feat, g_feat
 
+    def project_features(
+        self,
+        cell_feat: Tensor,
+        act_feat: Tensor,
+        g_feat: Tensor,
+        out_dtype: torch.dtype,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Differentiable projection of pre-extracted CrystalMech features into ``out_dtype``."""
+        cell_delta = F.linear(cell_feat.to(out_dtype), self.cell_in.weight.to(out_dtype))
+        act_delta = F.linear(act_feat.to(out_dtype), self.act_in.weight.to(out_dtype))
+        g_post_delta = F.linear(g_feat.to(out_dtype), self.global_post.weight.to(out_dtype))
+        return cell_delta, act_delta, g_post_delta
+
     def forward(
         self,
         types: Tensor,
@@ -513,7 +526,4 @@ class CrystalMechModule(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Return ``(cell_delta (M, d), act_delta (B*A, d), g_post_delta (B, d))`` in ``out_dtype``."""
         cell_feat, act_feat, g_feat = self.extract_features(types, raw, rel, dest, B, T, A, a0, N)
-        cell_delta = F.linear(cell_feat.to(out_dtype), self.cell_in.weight.to(out_dtype))
-        act_delta = F.linear(act_feat.to(out_dtype), self.act_in.weight.to(out_dtype))
-        g_post_delta = F.linear(g_feat.to(out_dtype), self.global_post.weight.to(out_dtype))
-        return cell_delta, act_delta, g_post_delta
+        return self.project_features(cell_feat, act_feat, g_feat, out_dtype)

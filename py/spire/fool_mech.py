@@ -718,6 +718,23 @@ class FoolMechModule(nn.Module):
             g_feat = torch.cat([deck_feat_b, combat_feat_b], dim=1)  # (B, 32)
             return card_feat, cr_feat, g_feat
 
+    def project_features(
+        self,
+        card_feat: Tensor,
+        cr_feat: Tensor,
+        g_feat: Tensor,
+        out_dtype: torch.dtype,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Differentiable projection of pre-extracted Fool features into ``out_dtype``."""
+        ent_delta = F.linear(
+            torch.cat([card_feat, cr_feat], dim=1).to(out_dtype),
+            torch.cat([self.card_in.weight, self.creature_in.weight], dim=1).to(out_dtype),
+        )
+        g_dt = g_feat.to(out_dtype)
+        g_pre_delta = F.linear(g_dt, self.global_in.weight.to(out_dtype))
+        g_post_delta = F.linear(g_dt, self.global_post.weight.to(out_dtype))
+        return ent_delta, g_pre_delta, g_post_delta
+
     def forward(
         self,
         types: Tensor,
@@ -732,12 +749,4 @@ class FoolMechModule(nn.Module):
     ) -> tuple[Tensor, Tensor, Tensor]:
         """Return ``(ent_delta (M, d), g_pre_delta (B, d), g_post_delta (B, d))`` in ``out_dtype``."""
         card_feat, cr_feat, g_feat = self.extract_features(types, raw, rel, dest, B, T, shared=shared)
-        # card_feat (Ent.CARD only) and cr_feat (Ent.CREATURE only) are strictly disjoint rows -> one fused GEMM.
-        ent_delta = F.linear(
-            torch.cat([card_feat, cr_feat], dim=1).to(out_dtype),
-            torch.cat([self.card_in.weight, self.creature_in.weight], dim=1).to(out_dtype),
-        )
-        g_dt = g_feat.to(out_dtype)
-        g_pre_delta = F.linear(g_dt, self.global_in.weight.to(out_dtype))
-        g_post_delta = F.linear(g_dt, self.global_post.weight.to(out_dtype))
-        return ent_delta, g_pre_delta, g_post_delta
+        return self.project_features(card_feat, cr_feat, g_feat, out_dtype)

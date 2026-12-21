@@ -41,9 +41,12 @@ _REWARD_RELIC_TYPE_NAME: str = "Relic"
 REWARD_RELIC_BEFORE_GOLD_NAMES: tuple[str, ...] = ("BOWLER_HAT", "DRAGON_FRUIT")
 _REWARD_GOLD_TYPE_NAME: str = "Gold"
 _GOLD_BLOCKING_RELIC_NAME: str = "ECTOPLASM"
-# Strictly beneficial multi-select DECK_ENCHANT enchantments (GnarledHammer -> SHARP 3, Kifuda -> ADROIT 3):
+# Strictly beneficial multi-select DECK_ENCHANT enchantments (GnarledHammer -> SHARP 3, Kifuda -> ADROIT 3, etc.):
 # confirming early with SEL_COUNT < SEL_MAX strictly throws away free permanent enchantments.
-_BENEFICIAL_DECK_ENCHANT_NAMES: tuple[str, ...] = ("SHARP", "ADROIT")
+_BENEFICIAL_DECK_ENCHANT_NAMES: tuple[str, ...] = (
+    "SHARP", "ADROIT", "INSTINCT", "NIMBLE", "MOMENTUM",
+    "VIGOROUS", "SOWN", "SWIFT", "CLONE", "INKY", "SLUMBERING_ESSENCE",
+)
 
 
 def reward_relic_before_gold_ids(vocab: Vocab | None) -> tuple[frozenset[int], int, int]:
@@ -426,6 +429,275 @@ def is_dominated_potion_discard(
     return len(dom) == len(disc_rows)
 
 
+# Tier-1 strictly-dominated macro action guards (I-10 / DominatedAndPowerFirstV1):
+#   T1-1 & T1-3: CARD_REWARD_ALT:SKIP when prev_rew_card_count == 1 AND (SACRIFICE or REROLL is legal).
+#                Multi-pack (prev_rew_card_count >= 2) or unknown (None) NEVER masks SKIP!
+#   T1-2:        CARD_REWARD_ALT:SACRIFICE unconditionally when REROLL is also legal (DRIFTWOOD free peek).
+#   T1-4:        REST Verb.PROCEED when MINIATURE_TENT owned AND free zero-downside option
+#                (LIFT/DIG/KINDLE/EVOLVE/HATCH) is legal. Preserves PROCEED when only HEAL/SMITH remain!
+#   T1-5:        REWARD Verb.DISCARD_POTION (and legal Potion reward) when unclaimed POTION_BELT is legal
+#                AND potion slots are full.
+_FREE_ZERO_DOWNSIDE_REST_OPTION_NAMES: tuple[str, ...] = ("LIFT", "DIG", "KINDLE", "EVOLVE", "HATCH")
+_MINIATURE_TENT_RELIC_NAME: str = "MINIATURE_TENT"
+_POTION_BELT_RELIC_NAME: str = "POTION_BELT"
+_REWARD_POTION_TYPE_NAME: str = "Potion"
+
+
+def dominated_macro_v1_ids(
+    vocab: Vocab | None,
+) -> tuple[int, int, int, int, frozenset[int], int, int]:
+    """Return ``(alt_skip, alt_sac, alt_reroll, mini_tent_id, free_rest_keys, potion_belt_id, rew_potion_key)``."""
+    if vocab is None:
+        return -1, -1, -1, -1, frozenset(), -1, -1
+    alt_skip = alt_sac = alt_reroll = -1
+    if "card_reward_alt" in vocab.categories:
+        aidx = vocab["card_reward_alt"].index
+        alt_skip = int(aidx.get("SKIP", -1))
+        alt_sac = int(aidx.get("SACRIFICE", -1))
+        alt_reroll = int(aidx.get("REROLL", -1))
+    mini_tent_id = potion_belt_id = -1
+    if "relic" in vocab.categories:
+        ridx = vocab["relic"].index
+        mini_tent_id = int(ridx.get(_MINIATURE_TENT_RELIC_NAME, -1))
+        potion_belt_id = int(ridx.get(_POTION_BELT_RELIC_NAME, -1))
+    free_rest_keys: frozenset[int] = frozenset()
+    if "rest_option" in vocab.categories:
+        roidx = vocab["rest_option"].index
+        free_rest_keys = frozenset(int(roidx[n]) for n in _FREE_ZERO_DOWNSIDE_REST_OPTION_NAMES if n in roidx)
+    rew_potion_key = -1
+    if "enum:RewardType" in vocab.categories:
+        rew_potion_key = int(vocab["enum:RewardType"].index.get(_REWARD_POTION_TYPE_NAME, -1))
+    return alt_skip, alt_sac, alt_reroll, mini_tent_id, free_rest_keys, potion_belt_id, rew_potion_key
+
+
+def count_unclaimed_reward_card_packs(frame: Frame, card_reward_keys: frozenset[int]) -> int:
+    """Count unclaimed ``Card`` / ``SpecialCard`` reward entries on a ``Kind.REWARD`` screen."""
+    if not card_reward_keys or int(frame.gvals[G.KIND]) != int(Kind.REWARD):
+        return 0
+    opts = frame.table(Table.OPTIONS)
+    if len(opts) == 0:
+        return 0
+    seat_idx = int(frame.gvals[int(G.ACTING_SEAT)])
+    opt_reward_item = int(OptionKind.REWARD_ITEM)
+    blocked = int(OptionFlag.LOCKED | OptionFlag.WAS_CHOSEN)
+    cnt = 0
+    for oi in range(len(opts)):
+        if int(opts[oi, OptionCol.KIND]) != opt_reward_item:
+            continue
+        if int(opts[oi, OptionCol.FLAGS]) & blocked:
+            continue
+        os = int(opts[oi, OptionCol.SEAT])
+        if os >= 0 and os != seat_idx:
+            continue
+        if int(opts[oi, OptionCol.KEY_ID]) in card_reward_keys:
+            cnt += 1
+    return cnt
+
+
+def dominated_card_reward_alt_rows(
+    frame: Frame,
+    alt_skip_key: int,
+    alt_sac_key: int,
+    alt_reroll_key: int,
+    prev_rew_card_count: int | None,
+    *,
+    excluded: Sequence[int] = (),
+) -> list[int]:
+    """Tier-1 T1-1, T1-2, T1-3 strictly-dominated ``Kind.CARD_REWARD`` alternative rows.
+
+    - T1-2: if both ``REROLL`` and ``SACRIFICE`` are legal, unconditionally masks ``SACRIFICE``.
+    - T1-1 & T1-3: iff ``prev_rew_card_count == 1`` AND (``SACRIFICE`` or ``REROLL`` is legal),
+      masks ``SKIP``. Multi-pack (``>= 2``) and unknown (``None``) NEVER mask ``SKIP``!
+    """
+    if int(frame.gvals[G.KIND]) != int(Kind.CARD_REWARD) or int(frame.gvals[G.IN_COMBAT]) != 0:
+        return []
+    n_act = frame.n_actions
+    if n_act <= 1:
+        return []
+    opts = frame.table(Table.OPTIONS)
+    if len(opts) == 0:
+        return []
+    excluded_set = frozenset(int(a) for a in excluded if 0 <= int(a) < n_act) if excluded else frozenset()
+    remaining_before = n_act - len(excluded_set)
+    if remaining_before <= 1:
+        return []
+
+    acts = frame.actions
+    n_opts = len(opts)
+    v_choose = int(Verb.CHOOSE_OPTION)
+    t_options = int(Table.OPTIONS)
+    ok_alt = int(OptionKind.CARD_REWARD_ALT)
+    blocked = int(OptionFlag.LOCKED | OptionFlag.WAS_CHOSEN)
+
+    skip_rows: list[int] = []
+    sac_rows: list[int] = []
+    reroll_rows: list[int] = []
+    for a in range(n_act):
+        if a in excluded_set:
+            continue
+        if int(acts[a, ActionCol.VERB]) != v_choose or int(acts[a, ActionCol.SRC_TABLE]) != t_options:
+            continue
+        oi = int(acts[a, ActionCol.SRC_ROW])
+        if not (0 <= oi < n_opts):
+            continue
+        if int(opts[oi, OptionCol.KIND]) != ok_alt or (int(opts[oi, OptionCol.FLAGS]) & blocked):
+            continue
+        key = int(opts[oi, OptionCol.KEY_ID])
+        if alt_reroll_key > 0 and key == alt_reroll_key:
+            reroll_rows.append(a)
+        elif alt_sac_key > 0 and key == alt_sac_key:
+            sac_rows.append(a)
+        elif alt_skip_key > 0 and key == alt_skip_key:
+            skip_rows.append(a)
+
+    out: list[int] = []
+    # T1-2: Unconditional SACRIFICE mask when REROLL is legal
+    if reroll_rows and sac_rows:
+        out.extend(sac_rows)
+    # T1-1 & T1-3: SKIP mask strictly when single-pack (prev_rew_card_count == 1) and (SACRIFICE or REROLL) legal
+    if prev_rew_card_count == 1 and (sac_rows or reroll_rows) and skip_rows:
+        out.extend(skip_rows)
+    if not out or len(out) >= remaining_before:
+        return []
+    return out
+
+
+def rest_miniature_tent_proceed_rows(
+    frame: Frame,
+    miniature_tent_id: int,
+    free_rest_keys: frozenset[int],
+    *,
+    excluded: Sequence[int] = (),
+) -> list[int]:
+    """Tier-1 T1-4: mask ``Verb.PROCEED`` on ``Kind.REST`` iff ``MINIATURE_TENT`` is owned AND
+    at least one free zero-downside option (``LIFT``/``DIG``/``KINDLE``/``EVOLVE``/``HATCH``) is legal."""
+    if miniature_tent_id <= 0 or not free_rest_keys:
+        return []
+    if int(frame.gvals[G.KIND]) != int(Kind.REST) or int(frame.gvals[G.IN_COMBAT]) != 0:
+        return []
+    n_act = frame.n_actions
+    if n_act <= 1:
+        return []
+    seat_idx = int(frame.gvals[int(G.ACTING_SEAT)])
+    if miniature_tent_id not in _owned_seat_relic_ids(frame, seat_idx):
+        return []
+    opts = frame.table(Table.OPTIONS)
+    if len(opts) == 0:
+        return []
+    excluded_set = frozenset(int(a) for a in excluded if 0 <= int(a) < n_act) if excluded else frozenset()
+    remaining_before = n_act - len(excluded_set)
+    if remaining_before <= 1:
+        return []
+
+    acts = frame.actions
+    n_opts = len(opts)
+    v_choose = int(Verb.CHOOSE_OPTION)
+    v_proceed = int(Verb.PROCEED)
+    t_options = int(Table.OPTIONS)
+    ok_rest = int(OptionKind.REST_OPTION)
+    blocked = int(OptionFlag.LOCKED | OptionFlag.WAS_CHOSEN)
+
+    has_free_opt = False
+    proceed_rows: list[int] = []
+    for a in range(n_act):
+        if a in excluded_set:
+            continue
+        v = int(acts[a, ActionCol.VERB])
+        if v == v_proceed:
+            proceed_rows.append(a)
+        elif v == v_choose and int(acts[a, ActionCol.SRC_TABLE]) == t_options:
+            oi = int(acts[a, ActionCol.SRC_ROW])
+            if 0 <= oi < n_opts and int(opts[oi, OptionCol.KIND]) == ok_rest and not (int(opts[oi, OptionCol.FLAGS]) & blocked):
+                if int(opts[oi, OptionCol.KEY_ID]) in free_rest_keys:
+                    has_free_opt = True
+
+    if not has_free_opt or not proceed_rows or len(proceed_rows) >= remaining_before:
+        return []
+    return proceed_rows
+
+
+def reward_potion_belt_rows(
+    frame: Frame,
+    potion_belt_id: int,
+    relic_reward_key: int = -1,
+    potion_reward_key: int = -1,
+    *,
+    excluded: Sequence[int] = (),
+) -> list[int]:
+    """Tier-1 T1-5: on ``Kind.REWARD``, if unclaimed ``POTION_BELT`` is legal AND acting seat's
+    potion slots are full, mask ``Verb.DISCARD_POTION`` (and any legal ``Potion`` reward row)."""
+    if potion_belt_id <= 0:
+        return []
+    if int(frame.gvals[G.KIND]) != int(Kind.REWARD) or int(frame.gvals[G.IN_COMBAT]) != 0:
+        return []
+    n_act = frame.n_actions
+    if n_act <= 1:
+        return []
+    seats = frame.table(Table.SEATS)
+    opts = frame.table(Table.OPTIONS)
+    relics = frame.table(Table.RELICS)
+    if len(seats) == 0 or len(opts) == 0 or len(relics) == 0:
+        return []
+    seat_idx = int(frame.gvals[int(G.ACTING_SEAT)])
+    srow = seats[min(seat_idx, len(seats) - 1)]
+    slots = int(srow[int(SeatCol.POTION_SLOTS)])
+    pots = frame.table(Table.POTIONS)
+    owned_pots = (
+        int(((pots[:, int(PotionCol.ZONE)] == int(ItemZone.OWNED)) & (pots[:, int(PotionCol.SEAT)] == seat_idx)).sum())
+        if len(pots) > 0
+        else 0
+    )
+    if owned_pots < slots:
+        return []
+
+    excluded_set = frozenset(int(a) for a in excluded if 0 <= int(a) < n_act) if excluded else frozenset()
+    remaining_before = n_act - len(excluded_set)
+    if remaining_before <= 1:
+        return []
+
+    acts = frame.actions
+    n_opts = len(opts)
+    n_relics = len(relics)
+    v_choose = int(Verb.CHOOSE_OPTION)
+    v_disc = int(Verb.DISCARD_POTION)
+    t_options = int(Table.OPTIONS)
+    t_relics = int(Table.RELICS)
+    ok_rew = int(OptionKind.REWARD_ITEM)
+    z_offer = int(ItemZone.OFFER)
+    blocked = int(OptionFlag.LOCKED | OptionFlag.WAS_CHOSEN)
+
+    has_potion_belt = False
+    disc_rows: list[int] = []
+    pot_rew_rows: list[int] = []
+    for a in range(n_act):
+        if a in excluded_set:
+            continue
+        v = int(acts[a, ActionCol.VERB])
+        if v == v_disc:
+            disc_rows.append(a)
+        elif v == v_choose and int(acts[a, ActionCol.SRC_TABLE]) == t_options:
+            oi = int(acts[a, ActionCol.SRC_ROW])
+            if not (0 <= oi < n_opts):
+                continue
+            if int(opts[oi, OptionCol.KIND]) != ok_rew or (int(opts[oi, OptionCol.FLAGS]) & blocked):
+                continue
+            key = int(opts[oi, OptionCol.KEY_ID])
+            if potion_reward_key > 0 and key == potion_reward_key:
+                pot_rew_rows.append(a)
+            elif (relic_reward_key < 0 or key == relic_reward_key) and int(opts[oi, OptionCol.REF_TABLE]) == t_relics:
+                ri = int(opts[oi, OptionCol.REF_ROW])
+                if 0 <= ri < n_relics and int(relics[ri, RelicCol.ZONE]) == z_offer:
+                    if int(relics[ri, RelicCol.RELIC_ID]) == potion_belt_id:
+                        has_potion_belt = True
+
+    if not has_potion_belt:
+        return []
+    out = disc_rows + pot_rew_rows
+    if not out or len(out) >= remaining_before:
+        return []
+    return out
+
+
 # EVENT joined the scope on 2026-11-15: Trial's DOUBLE_DOWN opens the abandon-run popup, the host offers only
 # NO there (auto-advanced) and the REJECT page returns unchanged with DOUBLE_DOWN still enabled. The policy
 # repeated it to the 30,000-decision cap in 64 episodes within 42 minutes of run l1-third.
@@ -490,7 +762,8 @@ class CycleBan:
 
     def __init__(self, vocab: Vocab, *, commit_select: bool = False, removal: RemovalRule | None = None,
                  mode: str = "mask", mask_dominated_potion_discard: bool = False,
-                 mask_reward_relic_before_card: bool = False) -> None:
+                 mask_reward_relic_before_card: bool = False,
+                 mask_dominated_macro_v1: bool = True) -> None:
         assert mode in RULES_MODES, mode
         self.vocab = vocab
         self.commit_select = commit_select
@@ -508,6 +781,24 @@ class CycleBan:
         self._rew_target_relics, self._rew_card_keys, self._rew_relic_key = reward_relic_before_card_ids(vocab)
         self._rew_gold_relics, self._rew_gold_key, self._ectoplasm_id = reward_relic_before_gold_ids(vocab)
         self._beneficial_enchants = beneficial_deck_enchant_ids(vocab)
+        self.mask_dominated_macro_v1 = bool(mask_dominated_macro_v1)
+        (
+            self._alt_skip_key,
+            self._alt_sac_key,
+            self._alt_reroll_key,
+            self._miniature_tent_id,
+            self._free_rest_keys,
+            self._potion_belt_id,
+            self._rew_potion_key,
+        ) = dominated_macro_v1_ids(vocab)
+        self._architect_event_id = (
+            int(vocab["event"].index.get("THE_ARCHITECT", -1)) if "event" in vocab.categories else -1
+        )
+        self._architect_dialogue_id = (
+            int(vocab["event_option_key"].index.get("THE_ARCHITECT.dialogue", -1))
+            if "event_option_key" in vocab.categories
+            else -1
+        )
         self.clear()
 
     def clear(self) -> None:
@@ -526,6 +817,8 @@ class CycleBan:
         self.extra_bans_applied: tuple[int, ...] = ()
         self.extra_ban_capacity_hits: int = 0
         self.reward_relic_bans_applied: tuple[int, ...] = ()
+        self._prev_rew_card_count: int | None = None
+        self.dominated_macro_bans_applied: tuple[int, ...] = ()
 
     def fork(self) -> "CycleBan":
         """An independent tracker in this one's state between two decisions (a fork child of the game, practice
@@ -533,7 +826,8 @@ class CycleBan:
         assert self.observed is None, "fork between record() and observe()"
         other = CycleBan(self.vocab, commit_select=self.commit_select, removal=self.removal, mode=self.mode,
                          mask_dominated_potion_discard=self.mask_dominated_potion_discard,
-                         mask_reward_relic_before_card=self.mask_reward_relic_before_card)
+                         mask_reward_relic_before_card=self.mask_reward_relic_before_card,
+                         mask_dominated_macro_v1=self.mask_dominated_macro_v1)
         other.room = self.room
         other.path = list(self.path)
         other.positions = dict(self.positions)
@@ -548,28 +842,36 @@ class CycleBan:
         other.extra_bans_applied = self.extra_bans_applied
         other.extra_ban_capacity_hits = self.extra_ban_capacity_hits
         other.reward_relic_bans_applied = self.reward_relic_bans_applied
+        other._prev_rew_card_count = self._prev_rew_card_count
+        other.dominated_macro_bans_applied = self.dominated_macro_bans_applied
         assert set(vars(other)) == set(vars(self)), "CycleBan.fork misses a field"
         return other
 
     def observe(self, frame: Frame, sample: Sample, *, extra_bans: Sequence[int] = ()) -> CycleStatus:
         assert self.observed is None, "record the selected action before observing again"
+        status = self._observe_impl(frame, sample, extra_bans=extra_bans)
+        self.observed = (frame.episode_id, frame.step_id)
+        return status
+
+    def _observe_impl(self, frame: Frame, sample: Sample, *, extra_bans: Sequence[int] = ()) -> CycleStatus:
         g = frame.gvals
         room = (frame.episode_id, g[G.ACT_INDEX], g[G.TOTAL_FLOOR], g[G.CUR_ROW],
                 g[G.CUR_COL], g[G.ROOM_TYPE])
         if room != self.room:
             self.clear()
             self.room = room
-        self.observed = (frame.episode_id, frame.step_id)
         self.active_bans = ()
         self.status = _CLEAR
         self.rule_row = self.rule_class = None
         self.extra_bans_applied = ()
         self.extra_ban_capacity_hits = 0
         self.reward_relic_bans_applied = ()
+        self.dominated_macro_bans_applied = ()
         sample.history[-CYCLE_BAN_SLOTS:] = 0
         # The v0.113 driver audit permits auto gaps (including AutoGold); their kinds are not in the frame.
         # Equal inputs alone are insufficient: record() breaks paths at the known aliased dialogue below.
         if g[G.KIND] not in MENU_KINDS or g[G.IN_COMBAT]:
+            self._prev_rew_card_count = None
             self.path.clear()
             self.positions.clear()
             self.key = None
@@ -582,8 +884,14 @@ class CycleBan:
                     self.status = CycleStatus(True, False, 0)
             return self.status
 
+        # Track unclaimed CardReward count on Kind.REWARD; preserve on Kind.CARD_REWARD; reset on other screens
+        if g[G.KIND] == Kind.REWARD:
+            self._prev_rew_card_count = count_unclaimed_reward_card_packs(frame, self._rew_card_keys)
+        elif g[G.KIND] != Kind.CARD_REWARD:
+            self._prev_rew_card_count = None
+
         self.key = key = state_key(sample)
-        # Multi-card-reward peek-reopen: first time observing a distinct
+        # Multi-card-reward peek-reopen (agy-1129-second-sweep Item 2): first time observing a distinct
         # CARD_REWARD screen after already seeing another pack is genuine epistemic progress (allowing
         # Look A -> Skip -> Look B -> Skip -> return to A), while skipping B still bans B immediately
         # and skipping A again with no newly seen pack re-bans A so exact loops stay strictly bounded.
@@ -663,6 +971,15 @@ class CycleBan:
                 rem = max(0, CYCLE_BAN_SLOTS - len(merged))
                 rew_applied = rew_cands[:rem]
                 merged.extend(rew_applied)
+        dom_macro_applied: list[int] = []
+        if self.mask_dominated_macro_v1 and not all_banned and not _env_disabled("SPIRE_DISABLE_DOMINATED_MACRO_GUARDS"):
+            dom_cands = [a for a in self._dominated_macro_v1_rows(frame, excluded=merged) if a not in merged]
+            dom_cap = min(CYCLE_BAN_SLOTS, max(0, sample.n_actions - 1))
+            if dom_cands and len(merged) < dom_cap:
+                for a in dom_cands:
+                    if a not in merged and len(merged) < dom_cap:
+                        merged.append(a)
+                        dom_macro_applied.append(a)
         pot_cap = min(CYCLE_BAN_SLOTS, max(0, sample.n_actions - 1))
         if pot_bans and len(merged) < pot_cap:
             for a in pot_bans:
@@ -683,6 +1000,7 @@ class CycleBan:
         self.extra_bans_applied = tuple(extra_applied)
         self.extra_ban_capacity_hits = extra_cap_hits
         self.reward_relic_bans_applied = tuple(rew_applied)
+        self.dominated_macro_bans_applied = tuple(dom_macro_applied)
         return self.status
 
     def record(self, frame: Frame, action: int) -> None:
@@ -750,6 +1068,35 @@ class CycleBan:
             exempt_non_combat_full=self._pot_exempt_non_combat_full,
         )
 
+    def _dominated_macro_v1_rows(self, frame: Frame, *, excluded: Sequence[int] = ()) -> list[int]:
+        """Tier-1 strictly-dominated macro rows: T1-1/T1-2/T1-3 CARD_REWARD_ALT, T1-4 MINIATURE_TENT, T1-5 POTION_BELT."""
+        kind = int(frame.gvals[G.KIND])
+        if kind == int(Kind.CARD_REWARD):
+            return dominated_card_reward_alt_rows(
+                frame,
+                self._alt_skip_key,
+                self._alt_sac_key,
+                self._alt_reroll_key,
+                self._prev_rew_card_count,
+                excluded=excluded,
+            )
+        if kind == int(Kind.REST):
+            return rest_miniature_tent_proceed_rows(
+                frame,
+                self._miniature_tent_id,
+                self._free_rest_keys,
+                excluded=excluded,
+            )
+        if kind == int(Kind.REWARD):
+            return reward_potion_belt_rows(
+                frame,
+                self._potion_belt_id,
+                self._rew_relic_key,
+                self._rew_potion_key,
+                excluded=excluded,
+            )
+        return []
+
     def _reward_relic_before_card_rows(self, frame: Frame, *, excluded: Sequence[int] = ()) -> list[int]:
         """Card-reward / gold-reward rows on Kind.REWARD when an unclaimed target relic can be claimed first."""
         return reward_relic_before_card_rows(
@@ -764,12 +1111,18 @@ class CycleBan:
         )
 
     def _advances_architect_dialogue(self, frame: Frame, action: int) -> bool:
-        if (frame.kind != Kind.EVENT
-                or self.vocab.name("event", frame.gvals[G.EVENT_ID]) != "THE_ARCHITECT"):
+        if (self._architect_event_id < 0
+                or self._architect_dialogue_id < 0
+                or frame.kind != Kind.EVENT
+                or int(frame.gvals[G.EVENT_ID]) != self._architect_event_id):
             return False
         row = frame.actions[action]
         if row[ActionCol.VERB] != Verb.CHOOSE_OPTION or row[ActionCol.SRC_TABLE] != Table.OPTIONS:
             return False
-        option = frame.table(Table.OPTIONS)[row[ActionCol.SRC_ROW]]
-        return (option[OptionCol.KIND] == OptionKind.EVENT_OPTION
-                and self.vocab.name("event_option_key", int(option[OptionCol.KEY_ID])) == "THE_ARCHITECT.dialogue")
+        opts = frame.table(Table.OPTIONS)
+        opt_row = int(row[ActionCol.SRC_ROW])
+        if not (0 <= opt_row < len(opts)):
+            return False
+        option = opts[opt_row]
+        return (int(option[OptionCol.KIND]) == int(OptionKind.EVENT_OPTION)
+                and int(option[OptionCol.KEY_ID]) == self._architect_dialogue_id)

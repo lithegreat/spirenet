@@ -102,6 +102,7 @@ class RemovalRule:
             self.rating[cid(name)] = int(r)
         base = np.full(n, _OTHER, np.int64)
         base[[cid(c) for c in table["curses"]]] = _CURSE
+        self._base_classes = base
         # character vocab id -> card id -> class rank (starter cards of other characters stay "other")
         self.classes: dict[int, np.ndarray] = {}
         for char in table["strike"]:
@@ -123,14 +124,21 @@ class RemovalRule:
             assert (acts[sel, ActionCol.SRC_TABLE] == Table.CARDS).all(), "SELECT_CARD rows name CARDS rows"
             seats = frame.table(Table.SEATS)
             seat = seats[seats[:, SeatCol.SEAT] == g[G.ACTING_SEAT]]
-            assert len(seat) == 1, "the acting seat has one SEATS row"
-            char = int(seat[0, SeatCol.CHARACTER_ID])
-            assert char in self.classes, f"no starter cards for character {self.char_names[char]}"
+            if len(seat) >= 1:
+                char = int(seat[0, SeatCol.CHARACTER_ID])
+                char_cls = self.classes.get(char, self._base_classes)
+            else:
+                char_cls = self._base_classes
             cards = frame.table(Table.CARDS)[acts[sel, ActionCol.SRC_ROW]]
             ids = cards[:, CardCol.CARD_ID].astype(np.int64)
-            rating = self.rating[ids]
-            assert (rating >= 0).all(), f"offered cards without a rating: {[self.names[i] for i in ids[rating < 0]]}"
-            cls = self.classes[char][ids]
+            n_known = len(self.rating)
+            in_bounds = (ids >= 0) & (ids < n_known)
+            safe_ids = np.where(in_bounds, ids, 0)
+            valid_card = in_bounds & (self.rating[safe_ids] >= 0)
+            # Gracefully handle <UNK>, <PAD>, unrated Status cards (rating < 0), and newer/modded cards:
+            # fall back to neutral rating 3 and class _OTHER instead of asserting or raising IndexError.
+            rating = np.where(valid_card, self.rating[safe_ids], 3)
+            cls = np.where(valid_card, char_cls[safe_ids], _OTHER)
             upgraded = np.where(cls == _CURSE, 0, cards[:, CardCol.UPGRADE_LEVEL])
             by_rating = np.where(cls == _OTHER, rating, 0)
             first = int(np.lexsort((sel, ids, upgraded, by_rating, cls))[0])
