@@ -1403,6 +1403,26 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                       random_ban=cfg.random_ban if cfg.random_ban.on else None,
                       random_ban_seed=(cfg.random_ban.seed, cfg.seed, cfg.run_start, slot, incarnation))
         t_check = [0.0]
+        ov_path = run_dir / "runtime_overrides.json"
+        ov_mtime = [-1.0]
+
+        def _poll_actor_overrides() -> None:
+            try:
+                if not ov_path.is_file():
+                    return
+                mt = ov_path.stat().st_mtime
+                if mt == ov_mtime[0]:
+                    return
+                ov_mtime[0] = mt
+                raw_ov = json.loads(ov_path.read_text(encoding="utf-8"))
+                from sts2_rl.runtime_overrides import apply_actor_overrides, validate_runtime_overrides
+
+                val = validate_runtime_overrides(raw_ov)
+                diff = apply_actor_overrides(policy, actor, val)
+                if diff:
+                    msg_q.put(("hparam_override", slot, {"side": f"actor{slot}", "diff": diff, "reason": str(raw_ov.get("reason", ""))}))
+            except Exception:
+                pass
 
         def should_stop() -> bool:
             now = time.time()
@@ -1411,6 +1431,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
                 gcp.settle()  # after the first weights: wait_for_weights above)
             if now - t_check[0] > 1.0:
                 t_check[0] = now
+                _poll_actor_overrides()
                 if not _parent_alive():
                     return True
             return stop.is_set()
@@ -1608,9 +1629,25 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         if ls.pipeline_prepare:
             prep_fail_at = int(os.environ.get("SPIRE_TEST_PREPARE_FAIL_AT", "-1"))  # tests: the preparer dies
             pipe = Preparer(learner, seg_ring, ls.iteration_samples, ls.max_staleness, backlog, prep_fail_at)
+        ov_path = run_dir / "runtime_overrides.json"
+        ov_mtime = -1.0
         while not stop.is_set() and _parent_alive():
             if beat is not None:
                 beat.value = time.time()
+            try:
+                if ov_path.is_file():
+                    mt = ov_path.stat().st_mtime
+                    if mt != ov_mtime:
+                        ov_mtime = mt
+                        raw_ov = json.loads(ov_path.read_text(encoding="utf-8"))
+                        from sts2_rl.runtime_overrides import apply_learner_overrides, validate_runtime_overrides
+
+                        val = validate_runtime_overrides(raw_ov)
+                        diff = apply_learner_overrides(learner, val)
+                        if diff:
+                            msg_q.put(("hparam_override", 0, {"side": "learner", "update": learner.updates, "diff": diff, "reason": str(raw_ov.get("reason", ""))}))
+            except Exception:
+                pass
             t0 = time.perf_counter()
             if pipe is None:
                 segs = seg_ring.take(ls.iteration_samples, current_version=learner.version,
@@ -1950,6 +1987,8 @@ class Aggregator:
             self.metrics.emit("eval", **payload)
         elif kind == "eval_event":
             self.metrics.emit("event", what="eval", **payload)
+        elif kind == "hparam_override":
+            self.metrics.emit("event", what="hparam_override", **payload)
         else:
             raise ValueError(f"unknown message kind {kind!r}")
 

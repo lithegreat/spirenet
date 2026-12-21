@@ -123,7 +123,16 @@ from .history import PublicHistory
 from .critic import crit_width, empty_crit, side_batch, truncated
 from .learner import FileWeightSource, WeightSource
 from .metrics import LONG_EPISODE_DECISIONS, ActionStats, EpisodeRecord, StageClock, canonical_lineup, percentiles
-from .model import GraphRunner, PinnedState, SpireNet, import_weights, packed_layout, packed_views
+from .model import (
+    GraphRunner,
+    PinnedState,
+    SpireNet,
+    batch_fast_flags_from_encoded,
+    batch_fast_flags_from_samples,
+    import_weights,
+    packed_layout,
+    packed_views,
+)
 from .pipes import PipeMux, PosixPipeMux
 from .proto import Frame, ProtocolError, ResetCmd, parse_frame
 from .rewards import Facts, frame_facts
@@ -745,7 +754,7 @@ class TorchPolicy:
         cap = self._caps.get(key)
         if cap is None or not cap.fits(need):
             if cap is not None:
-                self.runner.graphs.pop(cap, None)
+                self.runner.drop_shape(cap)
                 self._staging.pop(cap, None)
             cap = need if cap is None else BatchShape(*(max(a, b) for a, b in zip(cap.astuple(), need.astuple())))
             self._caps[key] = cap
@@ -799,7 +808,8 @@ class TorchPolicy:
             for k, v in batch.items():
                 stage[k].copy_(v)
             t1 = time.perf_counter_ns()
-            out = self.runner.run({k: stage[k] for k in batch}, shape, n, clone=False)
+            flags = batch_fast_flags_from_samples(samples, self.tok.layout)
+            out = self.runner.run({k: stage[k] for k in batch}, shape, n, clone=False, flags=flags)
             host = stage["_out"][:n]
             lv_t = [out["logits"], out["value"][:, None]]
             if self.critic:
@@ -887,7 +897,10 @@ class TorchPolicy:
         if crit_b is not None:
             stage["_np"]["crit"][:] = crit_b
         t1 = time.perf_counter_ns()
-        dev = self.runner.run_packed(stage["_buf"], shape, n)  # (n, A + 1): logits | value (| vc), on the device
+        flags = batch_fast_flags_from_encoded(
+            enc, lo, hi, self.tok.layout, kinds_row=kinds_row, in_combat_row=in_combat_row
+        )
+        dev = self.runner.run_packed(stage["_buf"], shape, n, flags=flags)  # (n, A + 1): logits | value (| vc), on the device
         host = stage["_out"][:n]
         host.copy_(dev, non_blocking=True)
         ev = torch.cuda.Event()
