@@ -53,6 +53,8 @@ from .calc6r6_inputs_v1 import Calc6r6InputsV1Module
 from .class_deck_mech import ClassDeckMechModule
 from .class_mech import ClassMech
 from .combat_tactical_v2 import CombatTacticalV2Module
+from .coop_control_v1 import CoopControlV1Module
+from .coop_control_v2 import CoopControlV2Module
 from .crystal_mech import CrystalMechModule
 from .crystal_mech_v2 import CrystalMechV2Module
 from .defect_detail_v1 import DefectDetailV1Module
@@ -342,6 +344,10 @@ def fill_skipped_zero_grads(model: nn.Module) -> None:
         skipped.extend(net.ironclad_control_v2.parameters())
     if net.silent_control_v1 is not None:
         skipped.extend(net.silent_control_v1.parameters())
+    if net.coop_control_v1 is not None:
+        skipped.extend(net.coop_control_v1.parameters())
+    if net.coop_control_v2 is not None:
+        skipped.extend(net.coop_control_v2.parameters())
     if net.silent_control_v2 is not None:
         skipped.extend(net.silent_control_v2.parameters())
     if net.regent_control_v1 is not None:
@@ -534,6 +540,9 @@ class ModelConfig:
     """Zero-init Ironclad Control v2 HAND/CREATURE/POTION/OPTION-CHOICE residual module stacked on V1 (False = off)."""
     silent_control_v1: bool = False
     """Zero-init pure-Python Silent Control v1 3-branch tactical module (HAND + CHOICE + CREATURE)."""
+    coop_control_v1: bool = False
+    coop_control_v2: bool = False
+    """Zero-init pure-Python Multiplayer Co-op Control v1 4-branch module (HAND + SEAT + CREATURE + REST)."""
     silent_control_v2: bool = False
     """Zero-init pure-Python Silent Control v2 2-branch residual module stacked on Silent Control v1."""
     regent_control_v1: bool = False
@@ -589,6 +598,8 @@ class ModelConfig:
         assert isinstance(self.ironclad_control_v1, bool), f"ironclad_control_v1 {self.ironclad_control_v1!r}: bool"
         assert isinstance(self.ironclad_control_v2, bool), f"ironclad_control_v2 {self.ironclad_control_v2!r}: bool"
         assert isinstance(self.silent_control_v1, bool), f"silent_control_v1 {self.silent_control_v1!r}: bool"
+        assert isinstance(self.coop_control_v1, bool), f"coop_control_v1 {self.coop_control_v1!r}: bool"
+        assert isinstance(self.coop_control_v2, bool), f"coop_control_v2 {self.coop_control_v2!r}: bool"
         assert isinstance(self.silent_control_v2, bool), f"silent_control_v2 {self.silent_control_v2!r}: bool"
         assert isinstance(self.regent_control_v1, bool), f"regent_control_v1 {self.regent_control_v1!r}: bool"
         assert isinstance(self.regent_control_v2, bool), f"regent_control_v2 {self.regent_control_v2!r}: bool"
@@ -667,6 +678,10 @@ def model_config_dict(config: ModelConfig) -> dict[str, Any]:
         del d["ironclad_control_v2"]
     if not config.silent_control_v1:
         del d["silent_control_v1"]
+    if not config.coop_control_v1:
+        del d["coop_control_v1"]
+    if not config.coop_control_v2:
+        del d["coop_control_v2"]
     if not config.silent_control_v2:
         del d["silent_control_v2"]
     if not config.regent_control_v1:
@@ -958,6 +973,8 @@ class SpireNet(nn.Module):
         self.ironclad_control_v1: IroncladControlV1Module | None = None
         self.ironclad_control_v2: IroncladControlV2Module | None = None
         self.silent_control_v1: SilentControlV1Module | None = None
+        self.coop_control_v1: CoopControlV1Module | None = None
+        self.coop_control_v2: CoopControlV2Module | None = None
         self.silent_control_v2: SilentControlV2Module | None = None
         self.regent_control_v1: RegentControlV1Module | None = None
         self.regent_control_v2: RegentControlV2Module | None = None
@@ -1192,6 +1209,12 @@ class SpireNet(nn.Module):
         if config.silent_control_v1:
             with torch.random.fork_rng(devices=[]):
                 self.silent_control_v1 = SilentControlV1Module(layout, d, catalog, config.init_std)
+        if config.coop_control_v1:
+            with torch.random.fork_rng(devices=[]):
+                self.coop_control_v1 = CoopControlV1Module(layout, d, catalog, config.init_std)
+        if config.coop_control_v2:
+            with torch.random.fork_rng(devices=[]):
+                self.coop_control_v2 = CoopControlV2Module(layout, d, catalog, config.init_std)
         if config.silent_control_v2:
             with torch.random.fork_rng(devices=[]):
                 self.silent_control_v2 = SilentControlV2Module(layout, d, catalog, config.init_std)
@@ -1302,6 +1325,10 @@ class SpireNet(nn.Module):
             self.ironclad_control_v2.reset_deterministic(self.config.init_std)
         if self.silent_control_v1 is not None:
             self.silent_control_v1.reset_deterministic(self.config.init_std)
+        if self.coop_control_v1 is not None:
+            self.coop_control_v1.reset_deterministic(self.config.init_std)
+        if self.coop_control_v2 is not None:
+            self.coop_control_v2.reset_deterministic(self.config.init_std)
         if self.silent_control_v2 is not None:
             self.silent_control_v2.reset_deterministic(self.config.init_std)
         if self.regent_control_v1 is not None:
@@ -1770,6 +1797,19 @@ class SpireNet(nn.Module):
                 P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
                 T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
                 pre_feats=None if _pre is None else _pre.get("sc1"),
+            )
+        if self.coop_control_v1 is not None:
+            P_tok = self.coop_control_v1.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                pre_feats=None if _pre is None else _pre.get("cc1"),
+            )
+        if self.coop_control_v2 is not None:
+            P_tok = self.coop_control_v2.apply_post_kid_tok(
+                P_tok, types, batch["raw"], dest, kid_type_only, kid_raw, R[k0:v0, 0],
+                T, BT, B, N, tok_types=tok_types, tok_raw=tok_raw, tok_owner=R[:BT, 0],
+                all_rel0=batch["rel"][:, 0],
+                pre_feats=None if _pre is None else _pre.get("cc2"),
             )
         if self.silent_control_v2 is not None:
             P_tok = self.silent_control_v2.apply_post_kid_tok(
@@ -2247,13 +2287,14 @@ class GraphRunner:
                 outputs = self._net(inputs, flags)
                 return self._pack_lv(outputs)[:n]
         key = self._graph_key(shape, flags)
-        g = self.graphs.get(key)
-        if g is None or g.packed is None:
-            g = self._capture(shape, packed=host, flags=key[1])
-        else:
-            self.graphs.move_to_end(key)
-            g.packed.copy_(host, non_blocking=True)
-        g.graph.replay()
+        with CAPTURE_LOCK:
+            g = self.graphs.get(key)
+            if g is None or g.packed is None:
+                g = self._capture_locked(shape, packed=host, flags=key[1])
+            else:
+                self.graphs.move_to_end(key)
+                g.packed.copy_(host, non_blocking=True)
+            g.graph.replay()
         return g.outputs["_lv"][:n]
 
     def __call__(self, samples: Sequence[Sample]) -> dict[str, Tensor]:
@@ -2280,14 +2321,15 @@ class GraphRunner:
                 outputs = self._net(inputs, flags)
             return {k: v[:n].clone() if clone else v[:n] for k, v in outputs.items()}
         key = self._graph_key(shape, flags)
-        g = self.graphs.get(key)
-        if g is None:
-            g = self._capture(shape, batch, flags=key[1])
-        else:
-            self.graphs.move_to_end(key)
-            for k, v in batch.items():
-                g.inputs[k].copy_(v, non_blocking=True)
-        g.graph.replay()
+        with CAPTURE_LOCK:
+            g = self.graphs.get(key)
+            if g is None:
+                g = self._capture_locked(shape, batch, flags=key[1])
+            else:
+                self.graphs.move_to_end(key)
+                for k, v in batch.items():
+                    g.inputs[k].copy_(v, non_blocking=True)
+            g.graph.replay()
         return {k: v[:n].clone() if clone else v[:n] for k, v in g.outputs.items()}
 
     def _capture(
@@ -2971,6 +3013,61 @@ class CompiledSpireNet(nn.Module):
 
             self._c_silent_ctrl = _tc(_run_silent_ctrl)
 
+        self._c_coop_ctrl: Any = None
+        if net.coop_control_v1 is not None:
+            cc1m = net.coop_control_v1
+            cc1_dtype = cc1m.hand_in.weight.dtype
+
+            def _run_coop_ctrl(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0 = BT, BT + Nk
+                N = BT + Nk + Nv + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
+                tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return cc1m.extract_features(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    T, BT, B, cc1_dtype, tok_owner=R_all[:BT, 0],
+                )
+
+            self._c_coop_ctrl = _tc(_run_coop_ctrl)
+
+        self._c_coop_ctrl2: Any = None
+        if net.coop_control_v2 is not None:
+            cc2m = net.coop_control_v2
+            cc2_dtype = cc2m.hand_in.weight.dtype
+
+            def _run_coop_ctrl2(
+                tok_mask: Tensor, act_mask: Tensor, kid_mask: Tensor, var_mask: Tensor,
+                types: Tensor, raw: Tensor, rel: Tensor, dest: Tensor,
+            ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+                B, T = tok_mask.shape
+                A = act_mask.shape[1]
+                Nk, Nv = kid_mask.shape[0], var_mask.shape[0]
+                BT = B * T
+                k0, v0 = BT, BT + Nk
+                N = BT + Nk + Nv + B * A
+                full_types = types.new_zeros(N + 2).index_copy(0, dest, types)
+                full_raw = raw.new_zeros(N + 2, raw.shape[1]).index_copy(0, dest, raw)
+                tok_types, kid_type_only = full_types[:BT], full_types[k0:v0]
+                tok_raw, kid_raw = full_raw[:BT], full_raw[k0:v0]
+                R_all = torch.full((N + 2, 3), N, dtype=torch.long, device=types.device).index_copy(0, dest, rel)
+                return cc2m.extract_features(
+                    tok_types, tok_raw, kid_type_only, kid_raw, R_all[k0:v0, 0],
+                    T, BT, B, cc2_dtype, tok_owner=R_all[:BT, 0],
+                    all_types=types, all_raw=raw, all_rel0=rel[:, 0],
+                )
+
+            self._c_coop_ctrl2 = _tc(_run_coop_ctrl2)
+
         self._c_silent_ctrl2: Any = None
         if net.silent_control_v2 is not None:
             sc2m = net.silent_control_v2
@@ -3266,6 +3363,10 @@ class CompiledSpireNet(nn.Module):
                 pre["ic2"] = self._c_ironclad_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
             if self._c_silent_ctrl is not None:
                 pre["sc1"] = self._c_silent_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            if self._c_coop_ctrl is not None:
+                pre["cc1"] = self._c_coop_ctrl(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
+            if self._c_coop_ctrl2 is not None:
+                pre["cc2"] = self._c_coop_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
             if self._c_silent_ctrl2 is not None:
                 pre["sc2"] = self._c_silent_ctrl2(tok_mask, act_mask, kid_mask, var_mask, types, raw, rel, dest)
             if self._c_regent_ctrl is not None:
@@ -3321,6 +3422,8 @@ def compile_spire_net(
         or net.ironclad_control_v1 is not None
         or net.ironclad_control_v2 is not None
         or net.silent_control_v1 is not None
+        or net.coop_control_v1 is not None
+        or net.coop_control_v2 is not None
         or net.silent_control_v2 is not None
         or net.regent_control_v1 is not None
         or net.regent_control_v2 is not None

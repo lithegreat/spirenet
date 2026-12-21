@@ -454,32 +454,35 @@ class MicroStepper:
         st.prepared_for = None
         b = len(idx)
         copy_stream = self.copy_stream
-        if copy_stream is None or self.shared_input:
-            r.dev.copy_(st.buf, non_blocking=True)
-            ev = torch.cuda.Event()
-            ev.record()
-            st.event = ev
-        else:
-            # An input of a different shape can be transferred while backward
-            # runs. Reusing this shape's device buffer must wait for its last replay.
-            compute = torch.cuda.current_stream(self.device)
-            if r.consumed is None:
-                r.dev.record_stream(copy_stream)
-                r.consumed = torch.cuda.Event()
-                r.consumed.record(compute)
-            if not uploaded:
-                self._upload(r, st, copy_stream)
-            compute.wait_event(st.event)
         self.micro_steps += 1
         self.padded_samples += shape.batch - b
-        if not self.graphs:
-            self._body(r)
-        else:
-            if self.tempered not in r.graphs:
-                self._capture(r)
-            r.graphs[self.tempered].replay()
-        if r.consumed is not None:
-            r.consumed.record(torch.cuda.current_stream(self.device))
+        # Hold CAPTURE_LOCK around legacy-default-stream CUDA ops so concurrent actor-thread
+        # graph captures (topology="threads") never trigger cudaErrorStreamCaptureImplicit.
+        with CAPTURE_LOCK:
+            if copy_stream is None or self.shared_input:
+                r.dev.copy_(st.buf, non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record()
+                st.event = ev
+            else:
+                # An input of a different shape can be transferred while backward
+                # runs. Reusing this shape's device buffer must wait for its last replay.
+                compute = torch.cuda.current_stream(self.device)
+                if r.consumed is None:
+                    r.dev.record_stream(copy_stream)
+                    r.consumed = torch.cuda.Event()
+                    r.consumed.record(compute)
+                if not uploaded:
+                    self._upload(r, st, copy_stream)
+                compute.wait_event(st.event)
+            if not self.graphs:
+                self._body(r)
+            else:
+                if self.tempered not in r.graphs:
+                    self._capture(r)
+                r.graphs[self.tempered].replay()
+            if r.consumed is not None:
+                r.consumed.record(torch.cuda.current_stream(self.device))
 
     def _body(self, r: _Res) -> None:
         """Forward + PPO loss + backward + diagnostics of the micro-batch in ``r``'s static buffers."""

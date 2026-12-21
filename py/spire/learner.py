@@ -194,6 +194,10 @@ class PPOConfig:
     class_deck_mech_lr_mult: float = 1.0
     # Dedicated LR multiplier for zero-init v2.2 shared modules (calc5/calc6/combat_tactical_v2/pile_forecast_v1/macro_obs_v1/crystal_mech_v2)
     v22_shared_lr_mult: float = 1.0
+    # Dedicated LR multiplier for zero-init CoopControlV1/V2 multiplayer residual modules (independent from v22_shared)
+    coop_control_lr_mult: float = 1.0
+    # Dedicated LR multiplier for zero-init role control modules grafted into co-op models (1.0 = keep in default groups)
+    role_control_lr_mult: float = 1.0
 
     def __post_init__(self) -> None:
         assert self.kl_lr_target is None or (math.isfinite(self.kl_lr_target) and self.kl_lr_target > 0), \
@@ -280,6 +284,10 @@ class PPOConfig:
             f"class_deck_mech_lr_mult {self.class_deck_mech_lr_mult}: must be finite > 0"
         assert math.isfinite(self.v22_shared_lr_mult) and self.v22_shared_lr_mult > 0.0, \
             f"v22_shared_lr_mult {self.v22_shared_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.coop_control_lr_mult) and self.coop_control_lr_mult > 0.0, \
+            f"coop_control_lr_mult {self.coop_control_lr_mult}: must be finite > 0"
+        assert math.isfinite(self.role_control_lr_mult) and self.role_control_lr_mult > 0.0, \
+            f"role_control_lr_mult {self.role_control_lr_mult}: must be finite > 0"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -309,6 +317,10 @@ class PPOConfig:
             del d["class_deck_mech_lr_mult"]
         if self.v22_shared_lr_mult == 1.0:
             del d["v22_shared_lr_mult"]
+        if self.coop_control_lr_mult == 1.0:
+            del d["coop_control_lr_mult"]
+        if self.role_control_lr_mult == 1.0:
+            del d["role_control_lr_mult"]
         for k, v in _EXIT_CONFIG_DEFAULTS:
             if d[k] == v:
                 del d[k]
@@ -546,6 +558,8 @@ def _param_groups(
     crystal_mech_lr_mult: float = 1.0,
     class_deck_mech_lr_mult: float = 1.0,
     v22_shared_lr_mult: float = 1.0,
+    coop_control_lr_mult: float = 1.0,
+    role_control_lr_mult: float = 1.0,
     *,
     split_plan: bool | None = None,
 ) -> list[dict[str, Any]]:
@@ -557,6 +571,7 @@ def _param_groups(
             no_decay.add(id(mod.exp_b1))
             no_decay.add(id(mod.exp_b2))
     do_split_plan = (plan_lr_mult != 1.0) if split_plan is None else bool(split_plan)
+    do_split_role_ctrl = role_control_lr_mult != 1.0
     plan_set = set(PLAN_PARAM_KEYS) if do_split_plan else ()
     decay: list[nn.Parameter] = []
     other: list[nn.Parameter] = []
@@ -571,6 +586,10 @@ def _param_groups(
     cdm_other: list[nn.Parameter] = []
     v22_decay: list[nn.Parameter] = []
     v22_other: list[nn.Parameter] = []
+    cc_decay: list[nn.Parameter] = []
+    cc_other: list[nn.Parameter] = []
+    rc_decay: list[nn.Parameter] = []
+    rc_other: list[nn.Parameter] = []
     _v22_prefixes = (
         "calc5_inputs.",
         "calc6_inputs.",
@@ -578,6 +597,12 @@ def _param_groups(
         "pile_forecast_v1.",
         "macro_obs_v1.",
         "crystal_mech_v2.",
+    )
+    _role_ctrl_prefixes = (
+        "necro_control_v1.",
+        "necro_control_v2.",
+        "silent_control_v1.",
+        "silent_control_v2.",
     )
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -607,6 +632,16 @@ def _param_groups(
                 v22_other.append(p)
             else:
                 v22_decay.append(p)
+        elif name.startswith(("coop_control_v1.", "coop_control_v2.")):
+            if p.ndim < 2 or id(p) in no_decay:
+                cc_other.append(p)
+            else:
+                cc_decay.append(p)
+        elif do_split_role_ctrl and name.startswith(_role_ctrl_prefixes):
+            if p.ndim < 2 or id(p) in no_decay:
+                rc_other.append(p)
+            else:
+                rc_decay.append(p)
         elif do_split_plan and name in plan_set:
             plan_p.append(p)
         elif p.ndim < 2 or id(p) in no_decay:
@@ -678,6 +713,26 @@ def _param_groups(
         groups.append({
             "params": v22_other, "weight_decay": 0.0,
             "lr_mult": float(v22_shared_lr_mult), "v22_shared": True,
+        })
+    if cc_decay:
+        groups.append({
+            "params": cc_decay, "weight_decay": weight_decay,
+            "lr_mult": float(coop_control_lr_mult), "coop_control": True,
+        })
+    if cc_other:
+        groups.append({
+            "params": cc_other, "weight_decay": 0.0,
+            "lr_mult": float(coop_control_lr_mult), "coop_control": True,
+        })
+    if rc_decay:
+        groups.append({
+            "params": rc_decay, "weight_decay": weight_decay,
+            "lr_mult": float(role_control_lr_mult), "role_control": True,
+        })
+    if rc_other:
+        groups.append({
+            "params": rc_other, "weight_decay": 0.0,
+            "lr_mult": float(role_control_lr_mult), "role_control": True,
         })
     return [g for g in groups if g["params"]]
 
@@ -909,6 +964,8 @@ class Learner:
                 crystal_mech_lr_mult=cfg.crystal_mech_lr_mult,
                 class_deck_mech_lr_mult=cfg.class_deck_mech_lr_mult,
                 v22_shared_lr_mult=cfg.v22_shared_lr_mult,
+                coop_control_lr_mult=cfg.coop_control_lr_mult,
+                role_control_lr_mult=cfg.role_control_lr_mult,
             )
         self.opt = torch.optim.AdamW(groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=cuda)
         for g in self.opt.param_groups:
@@ -1384,6 +1441,10 @@ class Learner:
             metrics["class_deck_mech_lr"] = float(lr * cfg.class_deck_mech_lr_mult)
         if cfg.v22_shared_lr_mult != 1.0:
             metrics["v22_shared_lr"] = float(lr * cfg.v22_shared_lr_mult)
+        if cfg.coop_control_lr_mult != 1.0:
+            metrics["coop_control_lr"] = float(lr * cfg.coop_control_lr_mult)
+        if cfg.role_control_lr_mult != 1.0:
+            metrics["role_control_lr"] = float(lr * cfg.role_control_lr_mult)
         return metrics
 
     def _confident_val_weights(self, rb: RolloutBatch, conf: np.ndarray) -> np.ndarray:
@@ -2738,6 +2799,10 @@ class Learner:
             compared = replace(compared, class_deck_mech_lr_mult=self.cfg.class_deck_mech_lr_mult)
         if saved_cfg.v22_shared_lr_mult != self.cfg.v22_shared_lr_mult:
             compared = replace(compared, v22_shared_lr_mult=self.cfg.v22_shared_lr_mult)
+        if saved_cfg.coop_control_lr_mult != self.cfg.coop_control_lr_mult:
+            compared = replace(compared, coop_control_lr_mult=self.cfg.coop_control_lr_mult)
+        if saved_cfg.role_control_lr_mult != self.cfg.role_control_lr_mult:
+            compared = replace(compared, role_control_lr_mult=self.cfg.role_control_lr_mult)
         if not allow_config_change and _normalise(compared.to_dict()) != _normalise(self.cfg.to_dict()):
             raise ValueError(f"{path}: checkpoint config differs from the learner's (allow_config_change=True "
                              "to override)")
@@ -2890,6 +2955,18 @@ class Learner:
         ):
             from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
             optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
+        elif any(k.startswith(("coop_control_v1.", "coop_control_v2.")) for k in model_state) and (
+            [bool(g.get("coop_control")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("coop_control")) for g in self.opt.param_groups]
+        ):
+            from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
+            optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
+        elif any(k.startswith(("necro_control_v1.", "necro_control_v2.", "silent_control_v1.", "silent_control_v2.")) for k in model_state) and (
+            [bool(g.get("role_control")) for g in optimizer_state["param_groups"]]
+            != [bool(g.get("role_control")) for g in self.opt.param_groups]
+        ):
+            from .migrate_public_inputs_v2 import repartition_public_inputs_v2_optimizer
+            optimizer_state = repartition_public_inputs_v2_optimizer(optimizer_state, self.model, self.opt)
         elif (not migrate_plan) and allow_config_change and (
             len(optimizer_state["param_groups"]) != len(self.opt.param_groups)
             or [bool(g.get("plan")) for g in optimizer_state["param_groups"]]
@@ -2897,11 +2974,11 @@ class Learner:
         ):
             if (
                 any(
-                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech") or g.get("v22_shared")
+                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech") or g.get("v22_shared") or g.get("coop_control") or g.get("role_control")
                     for g in self.opt.param_groups
                 )
                 or any(
-                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech") or g.get("v22_shared")
+                    g.get("public_inputs_v2") or g.get("fool_mech") or g.get("crystal_mech") or g.get("class_deck_mech") or g.get("v22_shared") or g.get("coop_control") or g.get("role_control")
                     for g in optimizer_state["param_groups"]
                 )
             ):
@@ -2935,6 +3012,10 @@ class Learner:
                 g["lr_mult"] = float(self.cfg.class_deck_mech_lr_mult)
             if g.get("v22_shared"):
                 g["lr_mult"] = float(self.cfg.v22_shared_lr_mult)
+            if g.get("coop_control"):
+                g["lr_mult"] = float(self.cfg.coop_control_lr_mult)
+            if g.get("role_control"):
+                g["lr_mult"] = float(self.cfg.role_control_lr_mult)
             if not g.get("critic"):
                 g["lr"] = float(resumed_lr * g.get("lr_mult", 1.0))
         if self.cfg.plans.hold_on:

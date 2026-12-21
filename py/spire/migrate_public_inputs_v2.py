@@ -169,14 +169,31 @@ def repartition_public_inputs_v2_optimizer(
     has_fm = any(bool(g.get("fool_mech")) for g in old_groups)
     has_cm = any(bool(g.get("crystal_mech")) for g in old_groups)
     has_cdm = any(bool(g.get("class_deck_mech")) for g in old_groups)
+    has_v22 = any(bool(g.get("v22_shared")) for g in old_groups)
+    has_cc = any(bool(g.get("coop_control")) for g in old_groups)
+    has_rc = any(bool(g.get("role_control")) for g in old_groups)
     plan_set = set(PLAN_PARAM_KEYS)
     req_params = [(n, p) for n, p in net.named_parameters() if p.requires_grad]
+    _v22_core_prefixes = (
+        "calc5_inputs.",
+        "calc6_inputs.",
+        "combat_tactical_v2.",
+        "pile_forecast_v1.",
+        "macro_obs_v1.",
+        "crystal_mech_v2.",
+    )
+    _rc_prefixes = (
+        "necro_control_v1.",
+        "necro_control_v2.",
+        "silent_control_v1.",
+        "silent_control_v2.",
+    )
 
     if len(old_groups) == 1:
         derived_groups = [[n for n, _ in req_params]]
     elif has_critic:
-        t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth = (
-            [], [], [], [], [], [], [], [], [], [], [], []
+        t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, v_dec, v_oth, cc_dec, cc_oth, rc_dec, rc_oth = (
+            [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []
         )
         for n, p in req_params:
             nd = p.ndim < 2 or id(p) in no_decay_critic
@@ -190,14 +207,20 @@ def repartition_public_inputs_v2_optimizer(
                 (m_oth if nd else m_dec).append(n)
             elif has_cdm and n.startswith("class_deck_mech."):
                 (d_oth if nd else d_dec).append(n)
+            elif has_cc and n.startswith(("coop_control_v1.", "coop_control_v2.")):
+                (cc_oth if nd else cc_dec).append(n)
+            elif has_v22 and (n.startswith(_v22_core_prefixes) or (not has_cc and n.startswith(("coop_control_v1.", "coop_control_v2.")))):
+                (v_oth if nd else v_dec).append(n)
+            elif has_rc and n.startswith(_rc_prefixes):
+                (rc_oth if nd else rc_dec).append(n)
             else:
                 (t_oth if nd else t_dec).append(n)
         derived_groups = [
-            g for g in (t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth) if g
+            g for g in (t_dec, t_oth, c_dec, c_oth, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, v_dec, v_oth, cc_dec, cc_oth, rc_dec, rc_oth) if g
         ]
     else:
-        dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth = (
-            [], [], [], [], [], [], [], [], [], [], []
+        dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, v_dec, v_oth, cc_dec, cc_oth, rc_dec, rc_oth = (
+            [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []
         )
         for n, p in req_params:
             nd = p.ndim < 2 or id(p) in no_decay
@@ -209,12 +232,18 @@ def repartition_public_inputs_v2_optimizer(
                 (m_oth if nd else m_dec).append(n)
             elif has_cdm and n.startswith("class_deck_mech."):
                 (d_oth if nd else d_dec).append(n)
+            elif has_cc and n.startswith(("coop_control_v1.", "coop_control_v2.")):
+                (cc_oth if nd else cc_dec).append(n)
+            elif has_v22 and (n.startswith(_v22_core_prefixes) or (not has_cc and n.startswith(("coop_control_v1.", "coop_control_v2.")))):
+                (v_oth if nd else v_dec).append(n)
+            elif has_rc and n.startswith(_rc_prefixes):
+                (rc_oth if nd else rc_dec).append(n)
             elif has_plan and n in plan_set:
                 pln.append(n)
             else:
                 (oth if nd else dec).append(n)
         derived_groups = [
-            g for g in (dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth) if g
+            g for g in (dec, oth, pln, p_dec, p_oth, f_dec, f_oth, m_dec, m_oth, d_dec, d_oth, v_dec, v_oth, cc_dec, cc_oth, rc_dec, rc_oth) if g
         ]
 
     assert len(derived_groups) == len(old_groups), (

@@ -165,6 +165,12 @@ class ModelSection:
     calc5_inputs: bool = False  # zero-init Calc5InputsModule (Tables 27-29 + GLOBAL[62..63])
     calc6_inputs: bool = False  # zero-init Calc6InputsModule (Tables 30-31)
     macro_obs_v1: bool = False  # zero-init MacroObsV1 module (False = off)
+    coop_control_v1: bool = False  # zero-init CoopControlV1 multiplayer module (False = off)
+    coop_control_v2: bool = False  # zero-init CoopControlV2 Table.VARS ally-save + team-lethal module (False = off)
+    silent_control_v1: bool = False  # zero-init SilentControlV1 module (False = off)
+    silent_control_v2: bool = False  # zero-init SilentControlV2 module (False = off)
+    necro_control_v1: bool = False  # zero-init NecroControlV1 module (False = off)
+    necro_control_v2: bool = False  # zero-init NecroControlV2 module (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -184,6 +190,12 @@ class ModelSection:
         config = dataclasses.replace(config, calc5_inputs=True) if self.calc5_inputs else config
         config = dataclasses.replace(config, calc6_inputs=True) if self.calc6_inputs else config
         config = dataclasses.replace(config, macro_obs_v1=True) if self.macro_obs_v1 else config
+        config = dataclasses.replace(config, coop_control_v1=True) if self.coop_control_v1 else config
+        config = dataclasses.replace(config, coop_control_v2=True) if self.coop_control_v2 else config
+        config = dataclasses.replace(config, silent_control_v1=True) if self.silent_control_v1 else config
+        config = dataclasses.replace(config, silent_control_v2=True) if self.silent_control_v2 else config
+        config = dataclasses.replace(config, necro_control_v1=True) if self.necro_control_v1 else config
+        config = dataclasses.replace(config, necro_control_v2=True) if self.necro_control_v2 else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:

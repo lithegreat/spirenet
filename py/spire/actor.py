@@ -596,7 +596,7 @@ class TorchPolicy:
     def __init__(self, net: SpireNet, tokenizer: Tokenizer, *, mode: Literal["sample", "greedy"] = "sample",
                  temperature: float = 1.0, use_graphs: bool = True, weights: WeightSource | None = None,
                  poll_interval: float = 0.5, seed: int = 0, version: int = 0, high_priority: bool = False,
-                 max_graphs: int = 64, exploration_by_kind: tuple[tuple[int, float], ...] = (),
+                 max_graphs: int = 128, exploration_by_kind: tuple[tuple[int, float], ...] = (),
                  exploration_choice_uniform: bool = False, exclude_discard_potion_uniform: bool = False,
                  compile_model: bool = False, frozen: bool = False,
                  combat_temperature: float = 1.0, critic: bool = False, include_pwin: bool = False,
