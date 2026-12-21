@@ -329,6 +329,7 @@ internal sealed partial class HookCache
     public const int OnceDmgSkipPenNib = 1 << 4;
     public const int OnceDmgSkipGigantification = 1 << 5;
     public const int OnceDmgSkipQuietus = 1 << 6;
+    public const int OnceDmgSkipFlutter = 1 << 7;
 
     public const int OnceBlkSkipStretch = 1 << 0;
     public const int OnceBlkSkipUnmovable = 1 << 1;
@@ -346,6 +347,7 @@ internal sealed partial class HookCache
             PenNib => (skipMask & OnceDmgSkipPenNib) != 0,
             GigantificationPower => (skipMask & OnceDmgSkipGigantification) != 0,
             QuietusPower => (skipMask & OnceDmgSkipQuietus) != 0,
+            FlutterPower => (skipMask & OnceDmgSkipFlutter) != 0,
             _ => false,
         };
     }
@@ -672,10 +674,15 @@ internal sealed partial class HookCache
         }
         decimal num = default(decimal);
         int num2 = Math.Min(poison.Amount, poison.TriggerCount);
+        var combatState = poison.Owner.CombatState;
+        if (combatState == null)
+        {
+            return 0;
+        }
         for (int i = 0; i < num2; i++)
         {
             decimal damage = poison.Amount - i;
-            damage = ModifyDamage(poison.Owner.CombatState.RunState, poison.Owner.CombatState, poison.Owner, null, damage, ValueProp.Unblockable | ValueProp.Unpowered, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
+            damage = ModifyDamage(combatState.RunState, combatState, poison.Owner, null, damage, ValueProp.Unblockable | ValueProp.Unpowered, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
             num += damage;
         }
         return (int)num;
@@ -796,10 +803,11 @@ internal sealed partial class HookCache
         }
         if (runGlobalHooks)
         {
-            num = ModifyDamage(card.Owner.RunState, card.CombatState, target, card.Owner.Creature, dv.BaseValue, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
-            if (target != null)
+            Creature? effectiveTarget = dv.Props.HasFlag(ValueProp.IsAoe) ? null : target;
+            num = ModifyDamage(card.Owner.RunState, card.CombatState, effectiveTarget, card.Owner.Creature, dv.BaseValue, dv.Props, card, null, ModifyDamageHookType.All, previewMode);
+            if (effectiveTarget != null)
             {
-                num = PreviewDamageResultSum(card.Owner.RunState, card.CombatState, target, num, dv.Props, card.Owner.Creature, card);
+                num = PreviewDamageResultSum(card.Owner.RunState, card.CombatState, effectiveTarget, num, dv.Props, card.Owner.Creature, card);
             }
         }
         dv.PreviewValue = num;
@@ -807,7 +815,7 @@ internal sealed partial class HookCache
 
     private static decimal PreviewDamageResultSum(IRunState runState, ICombatState? combatState, Creature target, decimal damage, ValueProp props, Creature? dealer, CardModel cardSource)
     {
-        List<DamageResult> list = CreatureCmd.GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource);
+        List<DamageResult> list = CreatureCmd.GetDamageResultsPreview(runState, combatState, target, damage, props, dealer, cardSource, DamagePreviewTiming.Immediate);
         int sum = 0;
         for (int i = 0; i < list.Count; i++)
         {

@@ -28,23 +28,24 @@ public sealed partial class ObsEncoder
     //  SEATS 23-31: public combat history of the current turn / combat
     // =====================================================================================================
 
-    /// <summary>MelodyCmd.PlayedThisTurn(player, Wah/Cho/Ki) (Commands/MelodyCmd.cs:33), shown as symbols by NFoolCombatUi.</summary>
+    /// <summary>MelodyCmd.Walk(player, null).Held (Wah/Cho/Ki), shown as symbols by NFoolCombatUi.</summary>
     private static int MelodyBits(Player p)
     {
         if (p.Character.Id.Entry != "FOOL")
         {
             return 0; // only the Fool's combat UI shows the melody; the history query is pointless for others
         }
+        IReadOnlySet<CardTag> held = MelodyCmd.Walk(p, null).Held;
         int bits = 0;
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Wah))
+        if (held.Contains(CardTag.Wah))
         {
             bits |= 1;
         }
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Cho))
+        if (held.Contains(CardTag.Cho))
         {
             bits |= 2;
         }
-        if (MelodyCmd.PlayedThisTurn(p, CardTag.Ki))
+        if (held.Contains(CardTag.Ki))
         {
             bits |= 4;
         }
@@ -486,15 +487,23 @@ public sealed partial class ObsEncoder
             {
                 // the tooltip's {Amount} when the icon does not show it (Templates.PowerPrinted, errata E-34)
                 int a = pw.Amount;
-                _w.AddVar(ownerTable, ownerRow, -1, _v.Id("var_name", Templates.PowerAmount), a, a, a, flags);
+                int aid = _v.Id("var_name", Templates.PowerAmount);
+                if (!_w.HasVar(ownerTable, ownerRow, -1, aid))
+                {
+                    _w.AddVar(ownerTable, ownerRow, -1, aid, a, a, a, flags);
+                }
                 continue;
             }
             if (!vars.TryGetValue(printed[i], out DynamicVar? dv) || dv is BoolVar || dv is StringVar)
             {
                 continue;
             }
-            int b = (int)dv.BaseValue;
-            _w.AddVar(ownerTable, ownerRow, -1, _v.Id("var_name", printed[i]), (int)dv.PreviewValue, b, b, flags | (dv.WasJustUpgraded ? VarFlag.JustUpgraded : 0));
+            int vid = _v.Id("var_name", printed[i]);
+            if (!_w.HasVar(ownerTable, ownerRow, -1, vid))
+            {
+                int b = (int)dv.BaseValue;
+                _w.AddVar(ownerTable, ownerRow, -1, vid, (int)dv.PreviewValue, b, b, flags | (dv.WasJustUpgraded ? VarFlag.JustUpgraded : 0));
+            }
         }
     }
 }

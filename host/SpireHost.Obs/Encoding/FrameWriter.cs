@@ -62,6 +62,25 @@ public sealed class FrameWriter
     private int[] _pubParentMenuOrder = new int[32];
     private int _pubParentMenuRows;
 
+    // extension tables POT_CALC (27), CARD_X_CALC (28), FOE_CALC5 (29) (Calc5, bit 25): written only by Build(..., calc5Truth: true)
+    private readonly int[] _potCalc = new int[SchemaX1.PotCalcMaxRows * SchemaX1.PotCalcNCols];
+    private int _potCalcRows;
+    private readonly int[] _cardXCalc = new int[SchemaX1.CardXCalcMaxRows * SchemaX1.CardXCalcNCols];
+    private int _cardXCalcRows;
+    private readonly int[] _foeCalc5 = new int[SchemaX1.FoeCalc5MaxRows * SchemaX1.FoeCalc5NCols];
+    private int _foeCalc5Rows;
+
+    // extension tables FOE_CALC6 (30), TURN_CALC6 (31) (Calc6, bit 26): written only by Build(..., calc6Truth: true)
+    private readonly int[] _foeCalc6 = new int[SchemaX1.FoeCalc6MaxRows * SchemaX1.FoeCalc6NCols];
+    private int _foeCalc6Rows;
+    private readonly int[] _turnCalc6 = new int[SchemaX1.TurnCalc6MaxRows * SchemaX1.TurnCalc6NCols];
+    private int _turnCalc6Rows;
+    // extension tables CALC6R6_RUN (32), FOE_CALC6R6 (33) (Calc6r6, bit 27): written only by Build(..., calc6r6Truth: true)
+    private readonly int[] _calc6r6Run = new int[SchemaX1.Calc6r6RunMaxRows * SchemaX1.Calc6r6RunNCols];
+    private int _calc6r6RunRows;
+    private readonly int[] _foeCalc6r6 = new int[SchemaX1.FoeCalc6r6MaxRows * SchemaX1.FoeCalc6r6NCols];
+    private int _foeCalc6r6Rows;
+
     // VARS staging: rows + sort keys
     private int[] _vars = new int[256 * 8];
     private long[] _varKeys = new long[256];
@@ -103,6 +122,13 @@ public sealed class FrameWriter
         _pubCardRowExtraRows = 0;
         _pubMapNodeOddsRows = 0;
         _pubParentMenuRows = 0;
+        _potCalcRows = 0;
+        _cardXCalcRows = 0;
+        _foeCalc5Rows = 0;
+        _foeCalc6Rows = 0;
+        _turnCalc6Rows = 0;
+        _calc6r6RunRows = 0;
+        _foeCalc6r6Rows = 0;
         Array.Clear(Global);
         Array.Clear(Header);
         _varCount = 0;
@@ -223,6 +249,113 @@ public sealed class FrameWriter
     public int PubCardRowExtraCount => _pubCardRowExtraRows;
     public int PubMapNodeOddsCount => _pubMapNodeOddsRows;
     public int PubParentMenuCount => _pubParentMenuRows;
+    public int PotCalcCount => _potCalcRows;
+    public int CardXCalcCount => _cardXCalcRows;
+    public int FoeCalc5Count => _foeCalc5Rows;
+    public int FoeCalc6Count => _foeCalc6Rows;
+    public int TurnCalc6Count => _turnCalc6Rows;
+    public int Calc6r6RunCount => _calc6r6RunRows;
+    public int FoeCalc6r6Count => _foeCalc6r6Rows;
+
+    /// <summary>Appends one CALC6R6_RUN row (table 32, 18 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddCalc6r6RunRow()
+    {
+        int r = _calc6r6RunRows;
+        if (r >= SchemaX1.Calc6r6RunMaxRows)
+        {
+            throw new InvalidOperationException($"CALC6R6_RUN table {SchemaX1.Calc6r6RunTable}: more than {SchemaX1.Calc6r6RunMaxRows} rows");
+        }
+        int cols = SchemaX1.Calc6r6RunNCols;
+        Span<int> row = new Span<int>(_calc6r6Run, r * cols, cols);
+        row.Clear();
+        _calc6r6RunRows = r + 1;
+        return row;
+    }
+
+    /// <summary>Appends one FOE_CALC6R6 row (table 33, 8 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddFoeCalc6r6Row()
+    {
+        int r = _foeCalc6r6Rows;
+        if (r >= SchemaX1.FoeCalc6r6MaxRows)
+        {
+            throw new InvalidOperationException($"FOE_CALC6R6 table {SchemaX1.FoeCalc6r6Table}: more than {SchemaX1.FoeCalc6r6MaxRows} rows");
+        }
+        int cols = SchemaX1.FoeCalc6r6NCols;
+        Span<int> row = new Span<int>(_foeCalc6r6, r * cols, cols);
+        row.Clear();
+        _foeCalc6r6Rows = r + 1;
+        return row;
+    }
+
+    /// <summary>Appends one POT_CALC row (table 27, 17 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddPotCalcRow()
+    {
+        int r = _potCalcRows;
+        if (r >= SchemaX1.PotCalcMaxRows)
+        {
+            throw new InvalidOperationException($"POT_CALC table {SchemaX1.PotCalcTable}: more than {SchemaX1.PotCalcMaxRows} rows");
+        }
+        Span<int> row = new Span<int>(_potCalc, r * SchemaX1.PotCalcNCols, SchemaX1.PotCalcNCols);
+        row.Clear();
+        _potCalcRows = r + 1;
+        return row;
+    }
+
+    /// <summary>Appends one CARD_X_CALC row (table 28, 8 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddCardXCalcRow()
+    {
+        int r = _cardXCalcRows;
+        if (r >= SchemaX1.CardXCalcMaxRows)
+        {
+            throw new InvalidOperationException($"CARD_X_CALC table {SchemaX1.CardXCalcTable}: more than {SchemaX1.CardXCalcMaxRows} rows");
+        }
+        Span<int> row = new Span<int>(_cardXCalc, r * SchemaX1.CardXCalcNCols, SchemaX1.CardXCalcNCols);
+        row.Clear();
+        _cardXCalcRows = r + 1;
+        return row;
+    }
+
+    /// <summary>Appends one FOE_CALC5 row (table 29, 11 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddFoeCalc5Row()
+    {
+        int r = _foeCalc5Rows;
+        if (r >= SchemaX1.FoeCalc5MaxRows)
+        {
+            throw new InvalidOperationException($"FOE_CALC5 table {SchemaX1.FoeCalc5Table}: more than {SchemaX1.FoeCalc5MaxRows} rows");
+        }
+        Span<int> row = new Span<int>(_foeCalc5, r * SchemaX1.FoeCalc5NCols, SchemaX1.FoeCalc5NCols);
+        row.Clear();
+        _foeCalc5Rows = r + 1;
+        return row;
+    }
+
+    /// <summary>Appends one FOE_CALC6 row (table 30, 14 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddFoeCalc6Row()
+    {
+        int r = _foeCalc6Rows;
+        if (r >= SchemaX1.FoeCalc6MaxRows)
+        {
+            throw new InvalidOperationException($"FOE_CALC6 table {SchemaX1.FoeCalc6Table}: more than {SchemaX1.FoeCalc6MaxRows} rows");
+        }
+        Span<int> row = new Span<int>(_foeCalc6, r * SchemaX1.FoeCalc6NCols, SchemaX1.FoeCalc6NCols);
+        row.Clear();
+        _foeCalc6Rows = r + 1;
+        return row;
+    }
+
+    /// <summary>Appends one TURN_CALC6 row (table 31, 20 cols) filled with 0 and returns it.</summary>
+    public Span<int> AddTurnCalc6Row()
+    {
+        int r = _turnCalc6Rows;
+        if (r >= SchemaX1.TurnCalc6MaxRows)
+        {
+            throw new InvalidOperationException($"TURN_CALC6 table {SchemaX1.TurnCalc6Table}: more than {SchemaX1.TurnCalc6MaxRows} rows");
+        }
+        Span<int> row = new Span<int>(_turnCalc6, r * SchemaX1.TurnCalc6NCols, SchemaX1.TurnCalc6NCols);
+        row.Clear();
+        _turnCalc6Rows = r + 1;
+        return row;
+    }
 
     /// <summary>Appends the single PUB_RUN row (table 21, 12 cols) filled with 0 and returns it.</summary>
     public Span<int> AddPubRunRow()
@@ -561,7 +694,7 @@ public sealed class FrameWriter
     /// <paramref name="forecast"/> the FORECAST trailer follows the v1 data (SchemaX1): bytes [0, X0) are those of the same
     /// frame without it except header words FRAME_BYTES and N_TABLES.
     /// </summary>
-    public void Build(bool forecast, bool calc, bool structuredRefs = false, bool publicInputsV2 = false)
+    public void Build(bool forecast, bool calc, bool structuredRefs = false, bool publicInputsV2 = false, bool calc5Truth = false, bool calc6Truth = false, bool calc6r6Truth = false)
     {
         if (!forecast && _forecastRows != 0)
         {
@@ -578,6 +711,14 @@ public sealed class FrameWriter
         if (!publicInputsV2 && (_pubRunRows | _pubCardMetaRows | _pubFoePassiveRows | _pubCardRowExtraRows) != 0)
         {
             throw new InvalidOperationException("PUB_* rows in a frame without the publicInputsV2 trailer");
+        }
+        if (!calc5Truth && (_potCalcRows | _cardXCalcRows | _foeCalc5Rows) != 0)
+        {
+            throw new InvalidOperationException("Calc5 trailer rows in a frame without the calc5Truth trailer");
+        }
+        if (!calc6Truth && (_foeCalc6Rows | _turnCalc6Rows) != 0)
+        {
+            throw new InvalidOperationException("Calc6 trailer rows in a frame without the calc6Truth trailer");
         }
         // ---- VARS: sort staged rows, write the table, fill owner slices ----
         int nv = _varCount;
@@ -857,6 +998,104 @@ public sealed class FrameWriter
                 Overflowed = true;
             }
         }
+        int pcCount = 0;
+        int cxCount = 0;
+        int f5Count = 0;
+        if (calc5Truth)
+        {
+            for (int i = 0; i < _potCalcRows; i++)
+            {
+                int or = _potCalc[i * SchemaX1.PotCalcNCols + PotCalcC.OwnerPotionRow];
+                if (or >= 0 && or < _rows[T.Potions])
+                {
+                    if (pcCount != i)
+                    {
+                        Array.Copy(_potCalc, i * SchemaX1.PotCalcNCols, _potCalc, pcCount * SchemaX1.PotCalcNCols, SchemaX1.PotCalcNCols);
+                    }
+                    int bt = _potCalc[pcCount * SchemaX1.PotCalcNCols + PotCalcC.BestTargetRow];
+                    if (bt >= _rows[T.Creatures])
+                    {
+                        _potCalc[pcCount * SchemaX1.PotCalcNCols + PotCalcC.BestTargetRow] = -1;
+                    }
+                    pcCount++;
+                }
+            }
+            for (int i = 0; i < _cardXCalcRows; i++)
+            {
+                int or = _cardXCalc[i * SchemaX1.CardXCalcNCols + CardXCalcC.OwnerCardRow];
+                if (or >= 0 && or < _rows[T.Cards])
+                {
+                    if (cxCount != i)
+                    {
+                        Array.Copy(_cardXCalc, i * SchemaX1.CardXCalcNCols, _cardXCalc, cxCount * SchemaX1.CardXCalcNCols, SchemaX1.CardXCalcNCols);
+                    }
+                    int bf = _cardXCalc[cxCount * SchemaX1.CardXCalcNCols + CardXCalcC.BestFoeRow];
+                    if (bf >= _rows[T.Creatures])
+                    {
+                        _cardXCalc[cxCount * SchemaX1.CardXCalcNCols + CardXCalcC.BestFoeRow] = -1;
+                    }
+                    cxCount++;
+                }
+            }
+            for (int i = 0; i < _foeCalc5Rows; i++)
+            {
+                int or = _foeCalc5[i * SchemaX1.FoeCalc5NCols + FoeCalc5C.OwnerRow];
+                if (or >= 0 && or < _rows[T.Creatures])
+                {
+                    if (f5Count != i)
+                    {
+                        Array.Copy(_foeCalc5, i * SchemaX1.FoeCalc5NCols, _foeCalc5, f5Count * SchemaX1.FoeCalc5NCols, SchemaX1.FoeCalc5NCols);
+                    }
+                    f5Count++;
+                }
+            }
+        }
+        int f6Count = 0;
+        int t6Count = 0;
+        if (calc6Truth)
+        {
+            for (int i = 0; i < _foeCalc6Rows; i++)
+            {
+                int or = _foeCalc6[i * SchemaX1.FoeCalc6NCols + FoeCalc6C.OwnerRow];
+                if (or >= 0 && or < _rows[T.Creatures])
+                {
+                    if (f6Count != i)
+                    {
+                        Array.Copy(_foeCalc6, i * SchemaX1.FoeCalc6NCols, _foeCalc6, f6Count * SchemaX1.FoeCalc6NCols, SchemaX1.FoeCalc6NCols);
+                    }
+                    f6Count++;
+                }
+            }
+            for (int i = 0; i < _turnCalc6Rows; i++)
+            {
+                int or = _turnCalc6[i * SchemaX1.TurnCalc6NCols + TurnCalc6C.OwnerRow];
+                if (or >= 0 && or < _rows[T.Creatures])
+                {
+                    if (t6Count != i)
+                    {
+                        Array.Copy(_turnCalc6, i * SchemaX1.TurnCalc6NCols, _turnCalc6, t6Count * SchemaX1.TurnCalc6NCols, SchemaX1.TurnCalc6NCols);
+                    }
+                    t6Count++;
+                }
+            }
+        }
+        int r66Count = calc6r6Truth ? _calc6r6RunRows : 0;
+        int f66Count = 0;
+        if (calc6r6Truth)
+        {
+            for (int i = 0; i < _foeCalc6r6Rows; i++)
+            {
+                int or = _foeCalc6r6[i * SchemaX1.FoeCalc6r6NCols + FoeCalc6r6C.OwnerRow];
+                if (or >= 0 && or < _rows[T.Creatures])
+                {
+                    if (f66Count != i)
+                    {
+                        Array.Copy(_foeCalc6r6, i * SchemaX1.FoeCalc6r6NCols, _foeCalc6r6, f66Count * SchemaX1.FoeCalc6r6NCols, SchemaX1.FoeCalc6r6NCols);
+                    }
+                    f66Count++;
+                }
+            }
+        }
         if (Overflowed)
         {
             Header[Hd.Flags] |= FrameFlag.Overflow;
@@ -896,6 +1135,25 @@ public sealed class FrameWriter
             words += SchemaV1.DirStride + mnoCount * SchemaX1.PubMapNodeOddsNCols;
             words += SchemaV1.DirStride + pmCount * SchemaX1.PubParentMenuNCols;
         }
+        int x4 = words;
+        if (calc5Truth)
+        {
+            words += SchemaV1.DirStride + pcCount * SchemaX1.PotCalcNCols;
+            words += SchemaV1.DirStride + cxCount * SchemaX1.CardXCalcNCols;
+            words += SchemaV1.DirStride + f5Count * SchemaX1.FoeCalc5NCols;
+        }
+        int x5 = words;
+        if (calc6Truth)
+        {
+            words += SchemaV1.DirStride + f6Count * SchemaX1.FoeCalc6NCols;
+            words += SchemaV1.DirStride + t6Count * SchemaX1.TurnCalc6NCols;
+        }
+        int x6 = words;
+        if (calc6r6Truth)
+        {
+            words += SchemaV1.DirStride + r66Count * SchemaX1.Calc6r6RunNCols;
+            words += SchemaV1.DirStride + f66Count * SchemaX1.FoeCalc6r6NCols;
+        }
         int bytes = words * 4;
         if (_out.Length < bytes)
         {
@@ -905,7 +1163,7 @@ public sealed class FrameWriter
         Header[Hd.Magic] = SchemaV1.FrameMagic;
         Header[Hd.SchemaVersion] = SchemaV1.Version;
         Header[Hd.FrameBytes] = bytes;
-        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0) + (structuredRefs ? 1 : 0) + (publicInputsV2 ? 6 : 0);
+        Header[Hd.NTables] = SchemaV1.NTables + (forecast ? 1 : 0) + (calc ? 3 : 0) + (structuredRefs ? 1 : 0) + (publicInputsV2 ? 6 : 0) + (calc5Truth ? 3 : 0) + (calc6Truth ? 2 : 0) + (calc6r6Truth ? 2 : 0);
         Header[Hd.GlobalLen] = SchemaV1.GlobalLen;
         Header[Hd.NActions] = _rows[T.Actions];
         int pos = SchemaV1.DataOffsetWords;
@@ -1050,6 +1308,106 @@ public sealed class FrameWriter
                 }
                 o[e] = SchemaX1.PubParentMenuTable;
                 o[e + 1] = pmCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+            }
+        }
+        if (calc5Truth)
+        {
+            int e = x4;
+            // Table 27: POT_CALC
+            {
+                int cols = SchemaX1.PotCalcNCols;
+                int n = pcCount * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_potCalc, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.PotCalcTable;
+                o[e + 1] = pcCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 28: CARD_X_CALC
+            {
+                int cols = SchemaX1.CardXCalcNCols;
+                int n = cxCount * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_cardXCalc, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.CardXCalcTable;
+                o[e + 1] = cxCount;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 29: FOE_CALC5
+            {
+                int cols = SchemaX1.FoeCalc5NCols;
+                int n = f5Count * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_foeCalc5, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.FoeCalc5Table;
+                o[e + 1] = f5Count;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+            }
+        }
+        if (calc6Truth)
+        {
+            int e = x5;
+            // Table 30: FOE_CALC6
+            {
+                int cols = SchemaX1.FoeCalc6NCols;
+                int n = f6Count * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_foeCalc6, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.FoeCalc6Table;
+                o[e + 1] = f6Count;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 31: TURN_CALC6
+            {
+                int cols = SchemaX1.TurnCalc6NCols;
+                int n = t6Count * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_turnCalc6, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.TurnCalc6Table;
+                o[e + 1] = t6Count;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+            }
+        }
+        if (calc6r6Truth)
+        {
+            int e = x6;
+            // Table 32: CALC6R6_RUN
+            {
+                int cols = SchemaX1.Calc6r6RunNCols;
+                int n = r66Count * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_calc6r6Run, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.Calc6r6RunTable;
+                o[e + 1] = r66Count;
+                o[e + 2] = cols;
+                o[e + 3] = (e + SchemaV1.DirStride) * 4;
+                o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));
+                e += SchemaV1.DirStride + n;
+            }
+            // Table 33: FOE_CALC6R6
+            {
+                int cols = SchemaX1.FoeCalc6r6NCols;
+                int n = f66Count * cols;
+                Span<int> dst = o.Slice(e + SchemaV1.DirStride, n);
+                new ReadOnlySpan<int>(_foeCalc6r6, 0, n).CopyTo(dst);
+                o[e] = SchemaX1.FoeCalc6r6Table;
+                o[e + 1] = f66Count;
                 o[e + 2] = cols;
                 o[e + 3] = (e + SchemaV1.DirStride) * 4;
                 o[e + 4] = unchecked((int)Fnv1a(MemoryMarshal.AsBytes(dst)));

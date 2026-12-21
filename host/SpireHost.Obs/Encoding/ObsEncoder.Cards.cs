@@ -164,6 +164,12 @@ public sealed partial class ObsEncoder
                 PileType.Discard => pcs.DiscardPile,
                 _ => pcs.ExhaustPile,
             };
+            if (Options.UseCalc6r5 && pile == PileType.Draw && s < _calc6r5DrawCards.Length)
+            {
+                IReadOnlyList<CardModel> dc6 = p.Cards;
+                _calc6r5DrawCards[s].Clear();
+                for (int di = 0; di < dc6.Count; di++) _calc6r5DrawCards[s].Add(dc6[di]);
+            }
             if (Options.CalcBlockAndLethalGuards && s < _drawAllSkill.Length)
             {
                 if (pile == PileType.Draw)
@@ -928,7 +934,11 @@ public sealed partial class ObsEncoder
             {
                 if (set.TryGetValue(printed[i], out DynamicVar? dv) && IsNumeric(dv))
                 {
-                    _w.AddVar(T.Cards, row, -1, _v.Id("var_name", printed[i]), (int)dv.PreviewValue, (int)dv.BaseValue, (int)dv.EnchantedValue, dv.WasJustUpgraded ? VarFlag.JustUpgraded : 0);
+                    int id = _v.Id("var_name", printed[i]);
+                    if (!_w.HasVar(T.Cards, row, -1, id))
+                    {
+                        _w.AddVar(T.Cards, row, -1, id, (int)dv.PreviewValue, (int)dv.BaseValue, (int)dv.EnchantedValue, dv.WasJustUpgraded ? VarFlag.JustUpgraded : 0);
+                    }
                 }
             }
             if (en != null && eset != null && eset.Count > 0)

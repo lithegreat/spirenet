@@ -365,7 +365,7 @@ public sealed class ProtocolServer : IPolicy, IEpisodeObserver
         int definedFlags = (c.NSeats > 1 ? 0xFF : 0x3F) | ResetFlag.Forecast | ResetFlag.Calc | ResetFlag.KnownDrawPositions | ResetFlag.StructuredRefs | ResetFlag.PublicInputsV2
             | ResetFlag.CalcTainted | ResetFlag.CalcWitheringPresence | ResetFlag.CalcSteamEruption | ResetFlag.CalcFoolDoubleBlock | ResetFlag.CalcFoolStretchOnce
             | ResetFlag.CalcReplayPowers | ResetFlag.CalcOnceModifiers | ResetFlag.CalcBlockAndLethalGuards | ResetFlag.CalcNecroRegentTruth | ResetFlag.CalcClassTruthMisc
-            | ResetFlag.Calc4Truth;
+            | ResetFlag.Calc4Truth | ResetFlag.Calc5Truth | ResetFlag.Calc6Truth | ResetFlag.Calc6r6Truth;
         if ((c.Flags & ~definedFlags) != 0)
         {
             why = "RESET flags 0x" + c.Flags.ToString("X") + " contain undefined bits";

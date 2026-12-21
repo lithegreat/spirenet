@@ -26,10 +26,10 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-PINNED_VERSION = "v0.114.0"
-PINNED_STS2_SHA256 = "ddceb87905b6096deb7be975922e24a53992453675df26df545b1c46b1826c5d"
-# LocalizationBootstrap accepts this bundle (the one this script builds from the v0.114.0 SlayTheSpire2.pck).
-PINNED_BUNDLE_SHA256 = "930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb"
+PINNED_VERSION = "v0.115.0"
+PINNED_STS2_SHA256 = "395dc11003ea6abed934d9ce13cec62c151715b30399a0d7805978a4e3bdbbf0"
+# LocalizationBootstrap accepts this bundle (the one this script builds from the v0.115.0 SlayTheSpire2.pck).
+PINNED_BUNDLE_SHA256 = "8032728c0cbe221caa4208aabb7773d76cced0a9ad1981beb87661beae56cf3f"
 BUNDLE_NAME = "fair-localization-eng.json"
 
 # The game's own managed assemblies the host needs (the .NET runtime assemblies of the data directory are not copied:

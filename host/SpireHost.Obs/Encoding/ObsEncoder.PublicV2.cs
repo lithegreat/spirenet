@@ -69,7 +69,7 @@ public sealed partial class ObsEncoder
             Permafrost pf => _inCombat && !pf._activatedThisCombat,
             VenerableTeaSet vts => vts.GainEnergyInNextCombat,
             FakeVenerableTeaSet fvts => fvts.GainEnergyInNextCombat,
-            ConductorsBaton cb => _inCombat && !cb._triggeredThisTurn,
+            ConductorsBaton cb => _inCombat && cb.Owner != null && !cb._triggeredCompletions.Contains(MegaCrit.Sts2.Core.Commands.MelodyCmd.Walk(cb.Owner, null).Resets),
             LavaLamp ll => Options.Calc4Truth && _inCombat && !ll.TookDamageThisCombat,
             MusicBox mb => Options.Calc4Truth && _inCombat && !mb._wasUsedThisTurn,
             CentennialPuzzle cp => Options.Calc4Truth && _inCombat && !cp.UsedThisCombat,
@@ -751,6 +751,10 @@ public sealed partial class ObsEncoder
         int endTurnAoe = 0;
         int nextTurnAoe = 0;
         bool hasRandomEndTurn = false;
+        Span<int> endHits = stackalloc int[16];
+        Span<int> nextHits = stackalloc int[16];
+        int nEndHits = 0;
+        int nNextHits = 0;
 
         IReadOnlyList<RelicModel> relics = player.Relics;
         for (int i = 0; i < relics.Count; i++)
@@ -760,14 +764,18 @@ public sealed partial class ObsEncoder
             {
                 if (playerSide && turnNum == sc.DynamicVars["DamageTurn"].IntValue)
                 {
-                    endTurnAoe += Math.Max(0, sc.DynamicVars.Damage.IntValue);
+                    int dmg = Math.Max(0, sc.DynamicVars.Damage.IntValue);
+                    endTurnAoe += dmg;
+                    if (dmg > 0 && nEndHits < endHits.Length) endHits[nEndHits++] = dmg;
                 }
             }
             else if (rel is ScreamingFlagon sf)
             {
                 if (playerSide && handCount == 0)
                 {
-                    endTurnAoe += Math.Max(0, sf.DynamicVars.Damage.IntValue);
+                    int dmg = Math.Max(0, sf.DynamicVars.Damage.IntValue);
+                    endTurnAoe += dmg;
+                    if (dmg > 0 && nEndHits < endHits.Length) endHits[nEndHits++] = dmg;
                 }
             }
             else if (rel is ObsidianVice ov)
@@ -780,6 +788,7 @@ public sealed partial class ObsEncoder
                         if (nHittable == 1)
                         {
                             endTurnAoe += dmg;
+                            if (nEndHits < endHits.Length) endHits[nEndHits++] = dmg;
                         }
                         else if (nHittable > 1)
                         {
@@ -798,6 +807,7 @@ public sealed partial class ObsEncoder
                         if (nHittable == 1)
                         {
                             endTurnAoe += dmg;
+                            if (nEndHits < endHits.Length) endHits[nEndHits++] = dmg;
                         }
                         else if (nHittable > 1)
                         {
@@ -808,11 +818,15 @@ public sealed partial class ObsEncoder
             }
             else if (rel is MercuryHourglass mh)
             {
-                nextTurnAoe += Math.Max(0, mh.DynamicVars.Damage.IntValue);
+                int dmg = Math.Max(0, mh.DynamicVars.Damage.IntValue);
+                nextTurnAoe += dmg;
+                if (dmg > 0 && nNextHits < nextHits.Length) nextHits[nNextHits++] = dmg;
             }
             else if (rel is MrStruggles)
             {
-                nextTurnAoe += Math.Max(1, turnNum + 1);
+                int dmg = Math.Max(1, turnNum + 1);
+                nextTurnAoe += dmg;
+                if (nNextHits < nextHits.Length) nextHits[nNextHits++] = dmg;
             }
         }
 
@@ -824,7 +838,9 @@ public sealed partial class ObsEncoder
             {
                 if (playerSide && bomb.Amount == 1)
                 {
-                    endTurnAoe += Math.Max(0, bomb.DynamicVars.Damage.IntValue);
+                    int dmg = Math.Max(0, bomb.DynamicVars.Damage.IntValue);
+                    endTurnAoe += dmg;
+                    if (dmg > 0 && nEndHits < endHits.Length) endHits[nEndHits++] = dmg;
                 }
             }
             else if (pw is RollingBoulderPower rb)
@@ -832,6 +848,7 @@ public sealed partial class ObsEncoder
                 if (rb.Amount > 0)
                 {
                     nextTurnAoe += rb.Amount;
+                    if (nNextHits < nextHits.Length) nextHits[nNextHits++] = rb.Amount;
                 }
             }
             else if (pw is GodByrdPower gb)
@@ -839,6 +856,7 @@ public sealed partial class ObsEncoder
                 if (gb.Amount > 0)
                 {
                     nextTurnAoe += gb.Amount;
+                    if (nNextHits < nextHits.Length) nextHits[nNextHits++] = gb.Amount;
                 }
             }
         }
@@ -860,6 +878,7 @@ public sealed partial class ObsEncoder
             int endDmg = hittable ? endTurnAoe : 0;
             int nextDmg = hittable ? nextTurnAoe : 0;
             int stuckArrows = 0;
+            int foeSlip = 0;
             int ei = r - allyCount;
             Creature? enemy = ei >= 0 && ei < enemies.Count ? enemies[ei] : null;
             if (enemy != null)
@@ -871,12 +890,28 @@ public sealed partial class ObsEncoder
                     {
                         stuckArrows += imp.Arrows.Count;
                     }
+                    else if (Options.Calc5Truth && epowers[pi] is SlipperyPower sp && sp.Amount > 0)
+                    {
+                        foeSlip += sp.Amount;
+                    }
+                }
+            }
+            if (Options.Calc5Truth && hittable && foeSlip > 0)
+            {
+                if (nEndHits > 0)
+                {
+                    SimulateSlipperyFixedOrder(endHits[..nEndHits], Math.Max(0, eblk), foeSlip, out endDmg, out _, out _);
+                }
+                if (nNextHits > 0)
+                {
+                    SimulateSlipperyFixedOrder(nextHits[..nNextHits], Math.Max(0, eblk), foeSlip, out nextDmg, out _, out _);
                 }
             }
 
             int flags = 0;
             bool canPassiveKill = !Options.Calc4Truth
-                || (!IsFoePassiveKillGuarded(r, enemy) && enemy != null && Hook.ShouldDie(_run, _cs, enemy, out _));
+                || (!(Options.Calc5Truth && foeSlip > 0 ? IsFoePassiveKillGuardedExceptSlippery(enemy) : IsFoePassiveKillGuarded(r, enemy))
+                    && enemy != null && Hook.ShouldDie(_run, _cs, enemy, out _));
             if (hittable && toKill >= 0 && endDmg >= toKill && canPassiveKill)
             {
                 flags |= PubFoePassiveFlag.EndTurnCanKill;
@@ -896,7 +931,9 @@ public sealed partial class ObsEncoder
             else if (playerSide && ehp >= 0 && enemy != null && Hook.ShouldDie(_run, _cs, enemy, out _))
             {
                 // Fallback when PublicInputsV2 is enabled without Calc: compute exact Poison/Doom phase flags directly.
-                int poison = Math.Max(0, _w.Get(T.Creatures, r, CreatureC.PoisonNextTurn));
+                int poison = Options.Calc5Truth && foeSlip > 0
+                    ? CalcPostSlipperyPoisonDmg(enemy, foeSlip)
+                    : Math.Max(0, _w.Get(T.Creatures, r, CreatureC.PoisonNextTurn));
                 int doom = enemy.GetPowerAmount<DoomPower>();
                 if (poison >= ehp)
                 {
@@ -915,6 +952,50 @@ public sealed partial class ObsEncoder
             row[PubFoePassiveC.StuckArrows] = stuckArrows;
             row[PubFoePassiveC.Flags] = flags;
         }
+    }
+
+    private bool IsFoePassiveKillGuardedExceptSlippery(Creature? enemy)
+    {
+        if (enemy == null || _cs == null)
+        {
+            return true;
+        }
+        bool hasReattach = false;
+        IReadOnlyList<PowerModel> ep = enemy.Powers;
+        for (int i = 0; i < ep.Count; i++)
+        {
+            PowerModel pw = ep[i];
+            if (pw is HardenedShellPower or BufferPower or IntangiblePower
+                or HardToKillPower or CurlUpPower or AdaptablePower or IllusionPower or SteamEruptionPower)
+            {
+                return true;
+            }
+            if (pw is SkittishPower sk && !sk.HasGainedBlockThisTurn)
+            {
+                return true;
+            }
+            if (pw is ReattachPower)
+            {
+                hasReattach = true;
+            }
+        }
+        if (hasReattach)
+        {
+            int aliveReattach = 0;
+            List<Creature> enemies = _cs._enemies;
+            for (int i = 0; i < enemies.Count; i++)
+            {
+                if (enemies[i].IsAlive && enemies[i].HasPower<ReattachPower>())
+                {
+                    aliveReattach++;
+                }
+            }
+            if (aliveReattach >= 2)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private bool IsFoePassiveKillGuarded(int creatureRow, Creature? enemy)

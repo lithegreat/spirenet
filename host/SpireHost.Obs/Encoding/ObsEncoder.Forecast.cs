@@ -87,11 +87,36 @@ public sealed partial class ObsEncoder
         // Entities.Creatures/Creature.cs:614-623); OnMovePerformed then sets _performedFirstMove.
         bool perf0 = !(monster.SpawnedThisTurn && _cs!.CurrentSide == CombatSide.Enemy);
         bool first0 = m._performedFirstMove || perf0;
+        bool tsRespawnPending = Options.Calc6Truth && monster is TestSubject && s0.Id == "RESPAWN_MOVE" && perf0;
+        int queenVulnArtNeeded = 0;
+        if (Options.Calc6Truth && monster is TorchHeadAmalgam && _cs != null)
+        {
+            bool enemyTurn = _cs.CurrentSide != CombatSide.Player;
+            List<Creature> enemies = _cs._enemies;
+            for (int i = 0; i < enemies.Count; i++)
+            {
+                Creature other = enemies[i];
+                if (other.IsAlive && other.Monster is Queen qm && (!enemyTurn || !_ctx.IntentPerformed(other)))
+                {
+                    string? qMoveId = qm.NextMove?.Id;
+                    if (qMoveId == "YOU_ARE_MINE_MOVE")
+                    {
+                        queenVulnArtNeeded = 3;
+                        break;
+                    }
+                    if (qMoveId == "DREAD_INITIAL_MOVE")
+                    {
+                        queenVulnArtNeeded = 4;
+                        break;
+                    }
+                }
+            }
+        }
 
         _forecastLog.Clear();
         _forecastLog.AddRange(m.StateLog);
         _forecast1.Clear();
-        if (!ForecastNext(m, s0, _forecastLog, perf0, first0, _forecast1))
+        if (!ForecastNext(m, monster, s0, _forecastLog, perf0, first0, tsRespawnPending, _forecast1))
         {
             Stats.ForecastUnknownNoFollowUp += 2;
             ForecastUnknownRow(ownerRow, 1, shownOrd);
@@ -120,7 +145,7 @@ public sealed partial class ObsEncoder
                 _forecastLog.Add(c1.Move);
             }
             _forecastStep.Clear();
-            known2 = ForecastNext(m, c1.Move, _forecastLog, performed: true, performedFirst: true, _forecastStep);
+            known2 = ForecastNext(m, monster, c1.Move, _forecastLog, performed: true, performedFirst: true, tsRespawnPending: false, _forecastStep);
             for (int k = 0; k < _forecastStep.Count; k++)
             {
                 ForecastCand c2 = _forecastStep[k];
@@ -135,7 +160,7 @@ public sealed partial class ObsEncoder
         ulong? savedNetId = LocalContext.NetId;
         try
         {
-            ForecastSlot(enemy, m, s0, ownerRow, 1, _forecast1, shownOrd);
+            ForecastSlot(enemy, m, s0, ownerRow, 1, _forecast1, shownOrd, perf0, queenVulnArtNeeded);
             if (!known2)
             {
                 Stats.ForecastUnknownNoFollowUp++;
@@ -148,7 +173,7 @@ public sealed partial class ObsEncoder
             }
             else
             {
-                ForecastSlot(enemy, m, s0, ownerRow, 2, _forecast2, shownOrd);
+                ForecastSlot(enemy, m, s0, ownerRow, 2, _forecast2, shownOrd, perf0, queenVulnArtNeeded);
             }
         }
         finally
@@ -163,7 +188,7 @@ public sealed partial class ObsEncoder
     /// False when the move has no follow-up state (GasBomb's EXPLODE_MOVE: the monster kills itself performing it, the game
     /// never rolls after it; GetNextState would throw): UNKNOWN reason U4 (notes/forecast/deviations.md).
     /// </summary>
-    private bool ForecastNext(MonsterMoveStateMachine m, MoveState s, List<MonsterState> log, bool performed, bool performedFirst, List<ForecastCand> into)
+    private bool ForecastNext(MonsterMoveStateMachine m, MonsterModel monster, MoveState s, List<MonsterState> log, bool performed, bool performedFirst, bool tsRespawnPending, List<ForecastCand> into)
     {
         bool canLeave = !s.MustPerformOnceBeforeTransitioning || performed;
         if (!canLeave || !performedFirst)
@@ -176,12 +201,12 @@ public sealed partial class ObsEncoder
         {
             return false;
         }
-        ForecastWalk(m, id, log, 1.0, via: false, 0, into);
+        ForecastWalk(m, monster, id, log, 1.0, via: false, 0, tsRespawnPending, into);
         return true;
     }
 
     /// <summary>One step of FindNextMoveState's do-loop: a move ends the chain, a branch state is evaluated without drawing.</summary>
-    private void ForecastWalk(MonsterMoveStateMachine m, string id, List<MonsterState> log, double p, bool via, int depth, List<ForecastCand> into)
+    private void ForecastWalk(MonsterMoveStateMachine m, MonsterModel monster, string id, List<MonsterState> log, double p, bool via, int depth, bool tsRespawnPending, List<ForecastCand> into)
     {
         if (depth >= ForecastMaxDepth)
         {
@@ -198,12 +223,21 @@ public sealed partial class ObsEncoder
                 ForecastAdd(into, move, p, via, stayed: false);
                 return;
             case ConditionalBranchState cond:
+                // Calc6r4 (H3): When TestSubject is currently on RESPAWN_MOVE, RespawnMove increments Respawns++
+                // BEFORE MonsterMoveStateMachine evaluates REVIVE_BRANCH. Simulate (Respawns + 1) read-only so
+                // Phase 2->3 forecasts PHASE3_LACERATE_MOVE (t+1) and BIG_POUNCE (t+2) instead of MULTI_CLAW_MOVE.
+                if (Options.Calc6Truth && tsRespawnPending && monster is TestSubject ts && cond.Id == "REVIVE_BRANCH")
+                {
+                    string targetId = (ts._respawns + 1) < 2 ? "MULTI_CLAW_MOVE" : "PHASE3_LACERATE_MOVE";
+                    ForecastWalk(m, monster, targetId, log, p, true, depth + 1, tsRespawnPending: false, into);
+                    return;
+                }
                 // ConditionalBranchState.GetNextState: the first branch whose condition holds now
                 foreach (ConditionalBranchState.ConditionalBranch b in cond.States)
                 {
                     if (b.Evaluate() > 0f)
                     {
-                        ForecastWalk(m, b.id, log, p, true, depth + 1, into);
+                        ForecastWalk(m, monster, b.id, log, p, true, depth + 1, tsRespawnPending, into);
                         return;
                     }
                 }
@@ -220,7 +254,7 @@ public sealed partial class ObsEncoder
                 }
                 if (sum == 0)
                 {
-                    ForecastWalk(m, branches[0].stateId, log, p, true, depth + 1, into);
+                    ForecastWalk(m, monster, branches[0].stateId, log, p, true, depth + 1, tsRespawnPending, into);
                     return;
                 }
                 for (int i = 0; i < branches.Count; i++)
@@ -228,7 +262,7 @@ public sealed partial class ObsEncoder
                     float w = ForecastWeight(m, branches[i], log);
                     if (w > 0f)
                     {
-                        ForecastWalk(m, branches[i].stateId, log, p * w / sum, true, depth + 1, into);
+                        ForecastWalk(m, monster, branches[i].stateId, log, p * w / sum, true, depth + 1, tsRespawnPending, into);
                     }
                 }
                 return;
@@ -321,7 +355,7 @@ public sealed partial class ObsEncoder
     }
 
     /// <summary>The rows of one slot: one per intent of each candidate (a placeholder for a move without intents).</summary>
-    private void ForecastSlot(Creature enemy, MonsterMoveStateMachine m, MoveState s0, int ownerRow, int ahead, List<ForecastCand> slot, int shownOrd)
+    private void ForecastSlot(Creature enemy, MonsterMoveStateMachine m, MoveState s0, int ownerRow, int ahead, List<ForecastCand> slot, int shownOrd, bool perf0, int queenVulnArtNeeded)
     {
         int n = slot.Count;
         int cls = n > 1 ? ForecastClass.Random : slot[0].Via ? ForecastClass.Conditional : ForecastClass.Fixed;
@@ -369,6 +403,69 @@ public sealed partial class ObsEncoder
                                 LocalContext.NetId = _run.Players[s].NetId;
                                 decimal mod = _hooks.ModifyDamage(_run, _cs, _run.Players[s].Creature, enemy, seAmt, ValueProp.Move, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
                                 row[ForecastC.DmgSeat0 + s] = Math.Max(0, (int)mod);
+                            }
+                        }
+                    }
+                    if (Options.Calc6Truth && intents[k] is AttackIntent atk && atk.DamageCalc != null)
+                    {
+                        // Calc6r4 (H3): TestSubject Phase 2 MULTI_CLAW_MOVE increments ExtraMultiClawCount++ after each execution.
+                        if (enemy.Monster is TestSubject && move.Id == "MULTI_CLAW_MOVE" && perf0)
+                        {
+                            int extraHits = s0.Id == "MULTI_CLAW_MOVE" ? ahead : (s0.Id == "RESPAWN_MOVE" && ahead == 2 ? 1 : 0);
+                            if (extraHits > 0)
+                            {
+                                row[ForecastC.Hits] += extraHits;
+                            }
+                        }
+                        // Calc6r4 (H3): Aeonglass INCREASING_INTENSITY_MOVE grants +(IncreasingIntensityBaseStrength + AdditionalStrength)
+                        // Strength before EBB_MOVE (t+1) and EYE_LASERS_MOVE (t+2), and at t+2 EBB_MOVE when currently on EYE_LASERS_MOVE.
+                        else if (enemy.Monster is Aeonglass ae && perf0
+                            && (s0.Id == "INCREASING_INTENSITY_MOVE" || (s0.Id == "EYE_LASERS_MOVE" && ahead == 2)))
+                        {
+                            int aeAddStr = ae.IncreasingIntensityBaseStrength + ae._additionalStrength;
+                            if (aeAddStr > 0)
+                            {
+                                decimal basePlusStr = atk.DamageCalc() + aeAddStr;
+                                for (int s = 0; s < _nSeats && s < 4; s++)
+                                {
+                                    if (Options.ViewMode != 0 && s != Options.ViewSeat)
+                                    {
+                                        continue;
+                                    }
+                                    LocalContext.NetId = _run.Players[s].NetId;
+                                    decimal mod = _hooks.ModifyDamage(_run, _cs, _run.Players[s].Creature, enemy, basePlusStr, ValueProp.Move, null, null, ModifyDamageHookType.All, CardPreviewMode.None);
+                                    row[ForecastC.DmgSeat0 + s] = Math.Max(0, (int)mod);
+                                }
+                            }
+                        }
+                        // Calc6r4 (H3): Queen YOU_ARE_MINE_MOVE (T2) / DREAD_INITIAL_MOVE applies 99 Vulnerable (+50%)
+                        // this turn, multiplying TorchHeadAmalgam's t+1 and t+2 attacks (unless player already has Vuln or enough Artifact).
+                        else if (queenVulnArtNeeded > 0 && enemy.Monster is TorchHeadAmalgam)
+                        {
+                            decimal baseD = atk.DamageCalc();
+                            for (int s = 0; s < _nSeats && s < 4; s++)
+                            {
+                                if (Options.ViewMode != 0 && s != Options.ViewSeat)
+                                {
+                                    continue;
+                                }
+                                Creature target = _run.Players[s].Creature;
+                                if (FindPowerFast<VulnerablePower>(target) != null || GetPowerAmtFast<ArtifactPower>(target) >= queenVulnArtNeeded)
+                                {
+                                    continue;
+                                }
+                                LocalContext.NetId = _run.Players[s].NetId;
+                                decimal vulnMult = 1.5m;
+                                DebilitatePower? deb = FindPowerFast<DebilitatePower>(target);
+                                if (deb != null)
+                                {
+                                    vulnMult = deb.ModifyVulnerableMultiplier(target, vulnMult, ValueProp.Move, enemy, null);
+                                }
+                                decimal preCap = _hooks.ModifyDamage(_run, _cs, target, enemy, baseD, ValueProp.Move, null, null,
+                                    ModifyDamageHookType.Additive | ModifyDamageHookType.Multiplicative, CardPreviewMode.None);
+                                decimal postCap = _hooks.ModifyDamage(_run, _cs, target, enemy, preCap * vulnMult, ValueProp.Move, null, null,
+                                    ModifyDamageHookType.Cap, CardPreviewMode.None);
+                                row[ForecastC.DmgSeat0 + s] = Math.Max(0, (int)postCap);
                             }
                         }
                     }

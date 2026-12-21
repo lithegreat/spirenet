@@ -130,7 +130,7 @@ public sealed partial class ObsEncoder
         _w.Global[Gl.LastWonTotalFloor] = -1;
         SetHeader(MsgType.Terminal, episodeId, stepId, autoSteps, Result.Aborted);
         _w.Header[Hd.Flags] = FrameFlag.Terminal | (Options.ViewMode == 0 ? FrameFlag.TeamView : 0);
-        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs, Options.PublicInputsV2);
+        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs, Options.PublicInputsV2, Options.Calc5Truth, Options.Calc6Truth, Options.Calc6r6Truth);
     }
 
     /// <summary>ERROR frame (schema 7.3, errata-v1 E-3): empty tables, global[0] = code.</summary>
@@ -139,7 +139,7 @@ public sealed partial class ObsEncoder
         _w.Clear();
         _w.Global[Gl.ErrorCode] = code;
         SetHeader(MsgType.Error, episodeId, stepId, 0, Result.InProgress);
-        _w.Build(forecast: false, calc: false, structuredRefs: false, publicInputsV2: false);
+        _w.Build(forecast: false, calc: false, structuredRefs: false, publicInputsV2: false, calc5Truth: false, calc6Truth: false);
     }
 
     private void SetHeader(int msg, int episodeId, int stepId, int autoSteps, int result)
@@ -185,6 +185,9 @@ public sealed partial class ObsEncoder
         Array.Clear(_discardAllSkill);
         Array.Clear(_drawTopGuaranteedSkill);
         Array.Clear(_drawTop2GuaranteedSkill);
+        ResetCalc5Scratch();
+        ResetCalc6Scratch();
+        ResetCalc6r6Scratch();
     }
 
     private int _lastTurnEndBlock;
@@ -212,6 +215,18 @@ public sealed partial class ObsEncoder
         if (Options.PublicInputsV2)
         {
             EncodePublicInputsV2();
+        }
+        if (Options.Calc5Truth)
+        {
+            EncodeCalc5Tables();
+        }
+        if (Options.Calc6Truth)
+        {
+            EncodeCalc6Tables();
+        }
+        if (Options.Calc6r6Truth)
+        {
+            EncodeCalc6r6Tables();
         }
         SetHeader(msg, episodeId, stepId, autoSteps, result);
         int flags = 0;
@@ -246,7 +261,7 @@ public sealed partial class ObsEncoder
         {
             _tick = Stopwatch.GetTimestamp();
         }
-        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs, Options.PublicInputsV2);
+        _w.Build(Options.Forecast, Options.Calc, Options.StructuredRefs, Options.PublicInputsV2, Options.Calc5Truth, Options.Calc6Truth, Options.Calc6r6Truth);
         Lap(8);
         if (Options.StructuredRefs)
         {
@@ -425,6 +440,10 @@ public sealed partial class ObsEncoder
                 g[Gl.SeatScreen0 + s] = _d != null && s == actingSeat ? (int)kind : (int)_ctx.SeatScreen(s);
                 g[Gl.SeatStatus0 + s] = _ctx.SeatStatusBits(s);
             }
+        }
+        if (Options.Calc5Truth)
+        {
+            EncodeActDominion(g);
         }
     }
 

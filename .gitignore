@@ -22,6 +22,8 @@ py/native/build/
 py/spire/_native*.pyd
 py/spire/_native*.so
 py/spire/_pipemux*.pyd
+py/spire/*.pdb
+py/spire/*.lib
 
 # editors / build
 .vs/

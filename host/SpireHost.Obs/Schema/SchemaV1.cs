@@ -108,8 +108,48 @@ public static class Gl
     /// </summary>
     public const int SelEnchantId = 60, SelEnchantAmount = 61;
 
+    /// <summary>
+    /// Calc5 (ResetFlag.Calc5Truth, bit 25) only (0 when Calc5Truth is OFF):
+    /// GLOBAL[62] = active Dread Act Dominion canonical ID (<see cref="ActDominion"/>, 0 = None, 1..12 = known Dominions, 13 = Unknown),
+    /// GLOBAL[63] = Dread Act Dominion flags bitmask (<see cref="ActDominionFlag"/>).
+    /// </summary>
+    public const int ActDominion = 62, ActDominionFlags = 63;
+
     /// <summary>ERROR frames only: the error code (also in global[0] per schema 7.3).</summary>
     public const int ErrorCode = 0;
+}
+
+/// <summary>GLOBAL[ACT_DOMINION] canonical Dread Act Dominion IDs (Calc5, bit 25; 0 when Calc5Truth is OFF or no Dominion active).</summary>
+public static class ActDominion
+{
+    public const int None = 0;
+    public const int Aeonglass = 1;
+    public const int CeremonialBeast = 2;
+    public const int Insatiable = 3;
+    public const int KaiserCrab = 4;
+    public const int Kin = 5;
+    public const int KnowledgeDemon = 6;
+    public const int LagavulinMatriarch = 7;
+    public const int Queen = 8;
+    public const int SoulFysh = 9;
+    public const int TestSubject = 10;
+    public const int Vantom = 11;
+    public const int WaterfallGiant = 12;
+    public const int Unknown = 13;
+}
+
+/// <summary>GLOBAL[ACT_DOMINION_FLAGS] bitmask (Calc5, bit 25; 0 when Calc5Truth is OFF).</summary>
+public static class ActDominionFlag
+{
+    public const int IsDreadRun = 1 << 0;
+    public const int ActiveInCombat = 1 << 1;
+    public const int ActiveInRun = 1 << 2;
+    public const int ClearedForBoss = 1 << 3;
+    public const int IsEnemyBuffDominion = 1 << 4;
+    public const int IsPlayerDebuffDominion = 1 << 5;
+    public const int HasSlipperyDominion = 1 << 6;
+    public const int HasExplosiveDominion = 1 << 7;
+    public const int ValidMask = (1 << 8) - 1;
 }
 
 public static class MsgType
@@ -279,6 +319,40 @@ public static class ResetFlag
     /// </summary>
     public const int Calc4Truth = 1 << 24;
 
+    /// <summary>
+    /// Bit 25 (33554432; default OFF): Calc5 causal truth &amp; zero-init additive channels:
+    ///   - Deterministic POT_CALC potion counterfactual previews (trailer table 27)
+    ///   - Exact SLIPPERY damage cap in FOE.DMG_REACHABLE / FOE.KILL / PUB_FOE_PASSIVE + FOE_CALC5 (trailer table 29)
+    ///   - EXPLOSIVE direct-kill self-damage/self-lethal &amp; DeathBlow/MagicBomb/Sandpit countdown Calc (FOE_CALC5 + TURN)
+    ///   - Explicit X-cost / Star-X sentinel (-2/-3) &amp; EFFECTIVE_X / total damage previews (CARD_X_CALC, trailer table 28)
+    ///   - Explicit Dread GLOBAL.ACT_DOMINION / ACT_DOMINION_FLAGS (GLOBAL[62..63])
+    /// Keeping Calc4-r2 (33553179) 100% bit-identical when bit 25 is OFF and vocab/catalog hashes 100% unchanged.
+    /// </summary>
+    public const int Calc5Truth = 1 << 25;
+
+    /// <summary>
+    /// Bit 26 (67108864; default OFF): Calc6 exact combat solvers &amp; zero-init additive channels (trailer tables 30-31):
+    ///   - #1 Death-Guard Split (FOE_CALC6): true kill vs phase-knockout (Adaptable, Reattach, SteamEruption, Skittish,
+    ///     HardenedShell, Intangible, WaterfallGiant hp=-1 invulnerability) + PainfulStabs + Nemesis next-turn Intangible
+    ///   - #2 Queen ChainsOfBinding / Bound 1-per-turn exact constraint inside CalcBest/CalcDamage/CalcDamageSlippery + TURN_CALC6
+    ///   - #3 Defect Orb Queue Evoke / Overflow / Dualcast / Quadcast / MultiCast / Shatter / Tempest / Dark-Lethal / Frost-Block
+    ///   - #4 Necrobinder In-Hand Doom (post-Artifact, incl. EndOfDays immediate kill) + In-Hand Summon (Dirge &amp; all immediate
+    ///     Summons, powered-only Osty shielding, unpowered Wither/Explosive bypass)
+    ///   - #5 Crusher+Rocket Surrounded.Facing (+50% backstab) exact flip delta &amp; CrabRage partner-enrage warning
+    ///   - #6 Plow (CeremonialBeast) &amp; Shriek (TerrorEel) exact stun-threshold gap &amp; reachability
+    ///   - Bonus: OptionFlag.Locked on stocked MerchantPotionEntry when !player.HasOpenPotionSlots
+    /// Keeping Calc5 (67107611) and Calc4-r2 (33553179) 100% bit-identical when bit 26 is OFF and vocab/catalog 0 bytes changed.
+    /// </summary>
+    public const int Calc6Truth = 1 << 26;
+
+    /// <summary>
+    /// Bit 27 (134217728; default OFF): Calc6r6 public meta-rule &amp; Tender/Flutter extension (trailer tables 32-33):
+    ///   - I-12: Full Act GrabBag encounter history (3-Elite bag + deterministic 3rd Elite + Weak/Strong normal masks)
+    ///   - I-13: PotionRewardOdds, strictly 0-leak PublicCardRarityOffset, lossless VisitedEventIds summary
+    ///   - I-22: TENDER_POWER multi-card -1 Str / -1 Dex decay + FLUTTER_POWER unblocked-hit stun &amp; post-stun 100% dmg
+    /// </summary>
+    public const int Calc6r6Truth = 1 << 27;
+
     /// <summary>Errata-v1: the default Python sends (DECISIONS-H1 F.2: combat frames carry neither map nor deck).</summary>
     public const int Default = AutoSingle | UpgradePreviews | TargetPreviews;
 }
@@ -296,6 +370,19 @@ public static class CostFlag
 public static class HandFlag
 {
     public const int CanPlay = 1 << 0, GlowGold = 1 << 1, GlowRed = 1 << 2, UnplayableIcon = 1 << 3;
+
+    /// <summary>
+    /// Calc6r3 (ResetFlag.Calc6Truth bit 26 only; 0 when Calc6Truth is OFF; Zone.Hand rows only):
+    /// per-hand-card exact Defect orb-control action signals (ignored by legacy tokenize *_bits(HAND_FLAGS, 4)).
+    ///   Bit 4: first card of a minimum-depth (1..3) deterministic orb-lethal sequence.
+    ///   Bit 5: channel card that non-lethally overflows a front Dark Orb (and is not an orb-lethal first step).
+    ///   Bit 6: slot-adder (Modded/Capacitor) that protects a threatened Dark Orb from non-lethal overflow.
+    ///   Bit 7: orb card that rotates/places a Dark Orb into slot 0 for LoopPower / GoldPlatedCables without overflowing Dark.
+    /// </summary>
+    public const int Calc6OrbLethalFirstStep = 1 << 4;
+    public const int Calc6OrbOverflowsDarkNonLethal = 1 << 5;
+    public const int Calc6OrbProtectsDark = 1 << 6;
+    public const int Calc6OrbLoopSlot0Upgrade = 1 << 7;
 }
 
 public static class VarFlag
@@ -436,6 +523,249 @@ public static class SchemaX1
     public const int PubParentMenuTable = 26;
     public const int PubParentMenuNCols = 8;
     public const int PubParentMenuMaxRows = 64;
+
+    // Calc5 trailer tables (2026-12-02; emitted in table-id order 27, 28, 29 iff ResetFlag.Calc5Truth):
+    public const int PotCalcTable = 27;
+    public const int PotCalcNCols = 17;
+    public const int PotCalcMaxRows = 48;
+
+    public const int CardXCalcTable = 28;
+    public const int CardXCalcNCols = 8;
+    public const int CardXCalcMaxRows = 64;
+
+    public const int FoeCalc5Table = 29;
+    public const int FoeCalc5NCols = 11;
+    public const int FoeCalc5MaxRows = 32;
+
+    // Calc6 trailer tables (2026-12-02; emitted in table-id order 30, 31 iff ResetFlag.Calc6Truth):
+    public const int FoeCalc6Table = 30;
+    public const int FoeCalc6NCols = 14;
+    public const int FoeCalc6MaxRows = 32;
+
+    public const int TurnCalc6Table = 31;
+    public const int TurnCalc6NCols = 20;
+    public const int TurnCalc6MaxRows = 4;
+
+    // Calc6r6 trailer tables (2026-12-04; emitted in table-id order 32, 33 iff ResetFlag.Calc6r6Truth):
+    public const int Calc6r6RunTable = 32;
+    public const int Calc6r6RunNCols = 18;
+    public const int Calc6r6RunMaxRows = 1;
+
+    public const int FoeCalc6r6Table = 33;
+    public const int FoeCalc6r6NCols = 8;
+    public const int FoeCalc6r6MaxRows = 32;
+}
+
+/// <summary>POT_CALC (trailer table 27, Calc5 bit 25): deterministic per-potion combat counterfactual previews.</summary>
+public static class PotCalcC
+{
+    public const int OwnerPotionRow = 0, BestTargetRow = 1, DmgSingle = 2, DmgAoe = 3, BlockGain = 4, HealGain = 5,
+        EnergyGain = 6, DrawGain = 7, VulnAmt = 8, WeakAmt = 9, StrGain = 10, DexGain = 11, PoisonAmt = 12,
+        AuxAmt = 13, HpLossMinWithPot = 14, FoeKillsWithPot = 15, Flags = 16;
+}
+
+/// <summary>POT_CALC.Flags bitmask (Calc5 bit 25).</summary>
+public static class PotCalcFlag
+{
+    public const int Usable = 1 << 0;
+    public const int DirectKill = 1 << 1;
+    public const int LethalEnabling = 1 << 2;
+    public const int KillsAttacker = 1 << 3;
+    public const int SavesLethal = 1 << 4;
+    public const int ReducesHpLoss = 1 << 5;
+    public const int BlockedByArtifact = 1 << 6;
+    public const int SelfDamaging = 1 << 7;
+    public const int HasRandomOrChoice = 1 << 8;
+    public const int DeterministicExact = 1 << 9;
+    public const int GrantsIntangible = 1 << 10;
+    public const int GrantsBuffer = 1 << 11;
+    public const int GrantsExtraTurn = 1 << 12;
+    public const int GrantsUtilityBuff = 1 << 13;
+    public const int IsAutomatic = 1 << 14;
+    public const int KillsAllFoes = 1 << 15;
+    public const int ValidMask = (1 << 16) - 1;
+}
+
+/// <summary>CARD_X_CALC (trailer table 28, Calc5 bit 25): explicit X-cost / Star-X sentinel and EFFECTIVE_X preview per hand X-cost card.</summary>
+public static class CardXCalcC
+{
+    public const int OwnerCardRow = 0, CostSentinel = 1, RawResource = 2, EffectiveX = 3, EffectiveHits = 4,
+        BestFoeRow = 5, TotalDmgBestFoe = 6, Flags = 7;
+}
+
+/// <summary>CARD_X_CALC.CostSentinel values (Calc5 bit 25).</summary>
+public static class CardXSentinel
+{
+    public const int EnergyX = -2;
+    public const int StarX = -3;
+}
+
+/// <summary>CARD_X_CALC.Flags bitmask (Calc5 bit 25).</summary>
+public static class CardXCalcFlag
+{
+    public const int IsEnergyX = 1 << 0;
+    public const int IsStarX = 1 << 1;
+    public const int IsZeroEffectX = 1 << 2;
+    public const int IsZeroEffectRetainOrExhaust = 1 << 3;
+    public const int HasChemicalX = 1 << 4;
+    public const int HasPlusOneUpgrade = 1 << 5;
+    public const int IsRetain = 1 << 6;
+    public const int IsExhaust = 1 << 7;
+    public const int IsHeavenlyDrillDoubled = 1 << 8;
+    public const int CanKillBestFoe = 1 << 9;
+    public const int IsPlayable = 1 << 10;
+    public const int ValidMask = (1 << 11) - 1;
+}
+
+/// <summary>FOE_CALC5 (trailer table 29, Calc5 bit 25): per-living-enemy Slippery, Explosive direct-kill, and Countdown truth.</summary>
+public static class FoeCalc5C
+{
+    public const int OwnerRow = 0, SlipperyAmt = 1, MaxHitsReachable = 2, HpDmgReachable = 3, PostSlipPoisonDmg = 4,
+        ExplosiveDmg = 5, ExplosiveSelfLossNow = 6, ExplosiveSelfLossMin = 7, DeathBlowDmg = 8, CountdownTurns = 9, Flags = 10;
+}
+
+/// <summary>FOE_CALC5.Flags bitmask (Calc5 bit 25).</summary>
+public static class FoeCalc5Flag
+{
+    public const int HasSlippery = 1 << 0;
+    public const int CanStripAllSlippery = 1 << 1;
+    public const int HasExplosive = 1 << 2;
+    public const int DirectKillLethalNow = 1 << 3;
+    public const int DirectKillLethalEvenMaxBlock = 1 << 4;
+    public const int DirectKillDealsHpLoss = 1 << 5;
+    public const int IsDeathBlowIntent = 1 << 6;
+    public const int HasSteamEruption = 1 << 7;
+    public const int IsSandpitLethalNextTurn = 1 << 8;
+    public const int CancelsMagicBombOnKill = 1 << 9;
+    public const int ExplosiveKillsPlayerOnTurnEnd = 1 << 10;
+    public const int ValidMask = (1 << 11) - 1;
+}
+
+/// <summary>FOE_CALC6 (trailer table 30, Calc6 bit 26): per-living-enemy phase-knockout, stun-threshold, Doom/Artifact, orb-evoke, backstab, and CrabRage truth.</summary>
+public static class FoeCalc6C
+{
+    public const int OwnerRow = 0, PhaseKnockoutDmg = 1, DmgToKnockoutGap = 2, StunThresholdHp = 3, HpDmgToStun = 4,
+        StunDmgDeficit = 5, PlayableDoomAfterArtifact = 6, DoomGapAfterHand = 7, ArtifactAmt = 8, OrbEvokeDmgToFoe = 9,
+        BackstabIncomingNow = 10, BackstabIncomingFlipped = 11, PartnerEnrageStr = 12, Flags = 13;
+}
+
+/// <summary>FOE_CALC6.Flags bitmask (Calc6 bit 26).</summary>
+public static class FoeCalc6Flag
+{
+    public const int CanKnockoutPhase = 1 << 0;
+    public const int WouldReviveOrPhase = 1 << 1;
+    public const int KnockoutCancelsAttack = 1 << 2;
+    public const int IsInvulnerable = 1 << 3;
+    public const int HardenedShellCapped = 1 << 4;
+    public const int HasPainfulStabs = 1 << 5;
+    public const int HasNemesis = 1 << 6;
+    public const int NemesisNextTurnIntangible = 1 << 7;
+    public const int HasStunThreshold = 1 << 8;
+    public const int CanTriggerStunThisTurn = 1 << 9;
+    public const int StunRemovesStrength = 1 << 10;
+    public const int DoomLethalWithHand = 1 << 11;
+    public const int DoomLethalBeforeActWithHand = 1 << 12;
+    public const int ArtifactBlocksDoom = 1 << 13;
+    public const int IsBackstabbing = 1 << 14;
+    public const int PartnerDeathEnrages = 1 << 15;
+    public const int ValidMask = (1 << 16) - 1;
+}
+
+/// <summary>TURN_CALC6 (trailer table 31, Calc6 bit 26): per-combat-seat Bound lockout, Defect Orb Evoke/Overflow, Necro Summon/Unpowered, and Surrounded facing flip truth.</summary>
+public static class TurnCalc6C
+{
+    public const int OwnerRow = 0, BoundInHand = 1, BoundPlayable = 2, BoundRemaining = 3, BestBoundBlock = 4,
+        BestBoundDmg = 5, OrbFrontKind = 6, OrbFrontEvokeVal = 7, OrbNetFrostBlockReachable = 8,
+        OrbNetPlasmaEnergyReachable = 9, OrbEvokeDmgBestFoe = 10, OrbHpLossMin = 11, SummonOstyHpReachable = 12,
+        SummonHpLossMin = 13, UnpoweredIncomingDmg = 14, SurroundedFacing = 15, FaceFlipIncomingDelta = 16,
+        HpLossNowIfFaceFlipped = 17, HpLossMinIfFaceFlipped = 18, Flags = 19;
+}
+
+/// <summary>TURN_CALC6.OrbFrontKind canonical orb types (Calc6 bit 26).</summary>
+public static class OrbKind6
+{
+    public const int None = 0;
+    public const int Lightning = 1;
+    public const int Frost = 2;
+    public const int Dark = 3;
+    public const int Plasma = 4;
+    public const int Glass = 5;
+}
+
+/// <summary>TURN_CALC6.SurroundedFacing values (Calc6 bit 26).</summary>
+public static class SurroundedFacing6
+{
+    public const int None = 0;
+    public const int Right = 1;
+    public const int Left = 2;
+}
+
+/// <summary>TURN_CALC6.Flags bitmask (Calc6 bit 26).</summary>
+/// <summary>CALC6R6_RUN (trailer table 32, bit 27): full Act GrabBag history, Potion/CardRarity odds, VisitedEventIds, Tender/Flutter/Baton flags.</summary>
+public static class Calc6r6RunC
+{
+    public const int ActEliteAllMask = 0, ActEliteBagMask = 1, NextEliteDetId = 2,
+        ActWeakVisitedMask = 3, ActStrongVisitedMask = 4, ActWeakRemCount = 5, ActStrongRemCount = 6,
+        PotionRewardOdds = 7, PublicCardRarityOffset = 8,
+        ActEventsVisitedMask = 9, SharedEventsMaskLo = 10, SharedEventsMaskHi = 11,
+        ActEventsVisitedCnt = 12, ActEventsRemCnt = 13, SharedEventsVisitedCnt = 14, SharedEventsRemCnt = 15,
+        TenderBlockDelta = 16, Flags = 17;
+}
+
+public static class Calc6r6RunFlag
+{
+    public const int NextEliteDeterministic = 1 << 0;
+    public const int CardRarityMasked = 1 << 1;
+    public const int HasWhiteBeastStatue = 1 << 2;
+    public const int HasSozu = 1 << 3;
+    public const int ScarcityActive = 1 << 4;
+    public const int HasTenderPower = 1 << 5;
+    public const int TenderReducesBlock = 1 << 6;
+    public const int TenderBreaksSurvival = 1 << 7;
+    public const int HasAnyFlutterFoe = 1 << 8;
+    public const int CanStunAnyFlutterFoe = 1 << 9;
+    public const int ConductorsBatonReady2 = 1 << 10;
+    public const int ValidMask = (1 << 11) - 1;
+}
+
+/// <summary>FOE_CALC6R6 (trailer table 33, bit 27): per-living-enemy Flutter stun/post-stun dmg &amp; Tender damage decay.</summary>
+public static class FoeCalc6r6C
+{
+    public const int OwnerRow = 0, FlutterAmt = 1, FlutterHitsReachable = 2, FlutterHitsDeficit = 3,
+        FlutterPostStunDmg = 4, FlutterCancelIncoming = 5, TenderDmgDelta = 6, Flags = 7;
+}
+
+public static class FoeCalc6r6Flag
+{
+    public const int HasFlutter = 1 << 0;
+    public const int CanStunFlutterThisTurn = 1 << 1;
+    public const int FlutterStunKills = 1 << 2;
+    public const int FlutterStunSavesLethal = 1 << 3;
+    public const int FlutterStunReducesHpLoss = 1 << 4;
+    public const int HasTender = 1 << 5;
+    public const int TenderReducesDmg = 1 << 6;
+    public const int TenderBreaksKill = 1 << 7;
+    public const int ValidMask = (1 << 8) - 1;
+}
+
+public static class TurnCalc6Flag
+{
+    public const int HasChainsOfBinding = 1 << 0;
+    public const int BoundSlotOpen = 1 << 1;
+    public const int BoundLockedOut = 1 << 2;
+    public const int BoundMultiplePlayable = 1 << 3;
+    public const int OrbFullSlots = 1 << 4;
+    public const int OrbDarkLethalNow = 1 << 5;
+    public const int OrbFrostSavesLethal = 1 << 6;
+    public const int OrbFrostReducesHpLoss = 1 << 7;
+    public const int OrbEvokeKillsAnyFoe = 1 << 8;
+    public const int HasSummonInHand = 1 << 9;
+    public const int SummonSavesLethal = 1 << 10;
+    public const int SummonReducesHpLoss = 1 << 11;
+    public const int UnpoweredBypassesOsty = 1 << 12;
+    public const int FaceFlipReducesDamage = 1 << 13;
+    public const int CanFlipFacingWithHand = 1 << 14;
+    public const int ValidMask = (1 << 15) - 1;
 }
 
 /// <summary>STRUCT_REF (trailer table 20, host/README.md, "Observation options"): structured public entity references.</summary>
@@ -550,7 +880,7 @@ public static class TurnC
 
 public static class TurnFlag
 {
-    public const int LethalNow = 1 << 0, LethalUnavoidable = 1 << 1, UnknownIncoming = 1 << 2, Reduced = 1 << 3, Capped = 1 << 4;
+    public const int LethalNow = 1 << 0, LethalUnavoidable = 1 << 1, UnknownIncoming = 1 << 2, Reduced = 1 << 3, Capped = 1 << 4, YahPowerArmed = 1 << 5;
 }
 
 /// <summary>FOE (trailer table 18): one row per living enemy.</summary>

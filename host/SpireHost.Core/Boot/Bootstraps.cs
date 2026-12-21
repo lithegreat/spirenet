@@ -98,11 +98,11 @@ public static class LocalizationBootstrap
 {
     public const string BundleName = "fair-localization-eng.json";
 
-    /// <summary>SHA256 of the v0.114.0 English bundle that host\tools\prepare_game_dir.py builds from SlayTheSpire2.pck.</summary>
-    public const string ExpectedBundleSha256 = "930ad636b677c4088f68aa3490191884b474cc43877fa27d872951e9524fd6eb";
+    /// <summary>SHA256 of the v0.115.0 English bundle that host\tools\prepare_game_dir.py builds from SlayTheSpire2.pck.</summary>
+    public const string ExpectedBundleSha256 = "8032728c0cbe221caa4208aabb7773d76cced0a9ad1981beb87661beae56cf3f";
 
-    /// <summary>SHA256 of the identical v0.114.0 English bundle without a trailing LF.</summary>
-    public const string ExpectedBundleSha256NoTrailingLf = "dae3f5c34f045ef580fe2ae7731383d3eae8831fa8363829cca35f47e63373b2";
+    /// <summary>SHA256 of the identical v0.115.0 English bundle without a trailing LF.</summary>
+    public const string ExpectedBundleSha256NoTrailingLf = "8032728c0cbe221caa4208aabb7773d76cced0a9ad1981beb87661beae56cf3f";
 
     public static int Tables;
     public static int Entries;
@@ -117,9 +117,9 @@ public static class LocalizationBootstrap
         }
         using JsonDocument doc = JsonDocument.Parse(bytes);
         JsonElement root = doc.RootElement;
-        if (root.GetProperty("version").GetString() != "v0.114.0" || root.GetProperty("language").GetString() != "eng")
+        if (root.GetProperty("version").GetString() != GameAssemblies.PinnedVersion || root.GetProperty("language").GetString() != "eng")
         {
-            throw new InvalidOperationException("Localization bundle is not v0.114.0/eng.");
+            throw new InvalidOperationException($"Localization bundle is not {GameAssemblies.PinnedVersion}/eng.");
         }
         if (LocManager.Instance != null)
         {
