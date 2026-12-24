@@ -57,13 +57,14 @@ from .distributions import (DEFAULT_POTION_EXPLORATION_ROOMS, batch_choice_keys,
                             potion_eligible_mask, potion_mix_log_probs, resolve_room_ids, uniform_cross_entropy)
 from .exit_buffer import ExitBuffer
 from .hlgauss_migration import migrate_hlgauss_optimizer, migrate_hlgauss_weights
-from .model import SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
+from .model import CAPTURE_LOCK, SpireNet, hl_gauss_probs, migrate_public_history_weights, state_to_cpu
 from .plan_migration import PLAN_PARAM_KEYS, repartition_plan_optimizer
 from .plans import PlanConfig, plan_teach_scale, unpack_plan_ids
 from .rollout import GAEConfig, RolloutBatch, Segment, SegmentEnd, apply_rloo, build_batch, stitch_joins
 from .taste import TasteConfig, taste_learner_metrics, taste_log_prob
 from .temperature import COMBAT_KINDS, check_temperature, tempered_log_probs
 from .schema import ActionCol, G, Kind, Verb
+from .seat_specialists import action_column, seat_kl
 from .seat_migration import migrate_seat_symmetry_optimizer, migrate_seat_symmetry_weights
 from .coop_migration import migrate_coop_features_optimizer, migrate_coop_features_weights
 from .calc_migration import migrate_calc_optimizer, migrate_calc_weights
@@ -184,6 +185,14 @@ class PPOConfig:
     exit_soft_beta: float = 0.0
     exit_precond: bool = False
     exit_apply_legal_mask: bool = False
+    # per-seat distillation from six single-character checkpoints (spire.seat_specialists): one bounded auxiliary step
+    # every ``seat_distil_every`` updates on ``seat_distil_rows`` of the update's samples, outside the PPO graphs. ``seat_distil_coef`` = its step size
+    # relative to lr (0 = no step; hot-reloadable); ``seat_distil_dir`` "" = off.
+    seat_distil_dir: str = ""
+    seat_distil_coef: float = 0.0
+    seat_distil_rows: int = 256
+    seat_distil_every: int = 4  # updates between two steps (one step costs about half a PPO update)
+    seat_distil_max_kl: float = 0.02
     # Dedicated LR multiplier for zero-init Public Inputs v2 parameters (1.0 = default, omitted from config dicts)
     public_inputs_v2_lr_mult: float = 1.0
     # Dedicated LR multiplier for zero-init FoolMechModule parameters (1.0 = default, omitted from config dicts)
@@ -263,6 +272,9 @@ class PPOConfig:
             f"exit_soft_beta {self.exit_soft_beta}: >= 0"
         assert isinstance(self.exit_precond, bool), self.exit_precond
         assert isinstance(self.exit_apply_legal_mask, bool), self.exit_apply_legal_mask
+        assert math.isfinite(self.seat_distil_coef) and self.seat_distil_coef >= 0.0, self.seat_distil_coef
+        assert self.seat_distil_coef == 0.0 or self.seat_distil_dir, "seat_distil_coef > 0 requires seat_distil_dir"
+        assert self.seat_distil_rows >= 1 and self.seat_distil_every >= 1 and self.seat_distil_max_kl > 0.0
         if isinstance(self.potion_exploration_rooms, list):
             object.__setattr__(self, "potion_exploration_rooms", tuple(self.potion_exploration_rooms))
         assert math.isfinite(self.potion_exploration) and 0.0 <= self.potion_exploration < 1.0, \
@@ -346,6 +358,11 @@ _EXIT_CONFIG_DEFAULTS: tuple[tuple[str, Any], ...] = (
     ("exit_soft_beta", 0.0),
     ("exit_precond", False),
     ("exit_apply_legal_mask", False),
+    ("seat_distil_dir", ""),
+    ("seat_distil_coef", 0.0),
+    ("seat_distil_rows", 256),
+    ("seat_distil_every", 4),
+    ("seat_distil_max_kl", 0.02),
 )
 
 
@@ -1070,6 +1087,9 @@ class Learner:
         self._exit_buf: ExitBuffer | None = None
         self._exit_rng: np.random.Generator | None = None
         self._exit_lr_scale: float = 1.0
+        self.seat_teachers: dict[int, nn.Module] = {}  # by character id (set_seat_teachers)
+        self._seat_distil_scale = 1.0
+        self._last_ppo_kl = 0.0
         if cfg.exit_coef > 0.0:
             vocab_hash = int(tokenizer.vocab.hash) if isinstance(tokenizer, Tokenizer) else None
             self._exit_buf = ExitBuffer(
@@ -1342,6 +1362,9 @@ class Learner:
                     break
                 epochs_done = epoch + 1.0
         exit_metrics = self._exit_step(lr) if cfg.exit_coef > 0.0 else None
+        seat_distil = (self._seat_distil_step(rb.samples if blk is None else blk, rb.n_legal, lr)
+                       if self.seat_teachers and cfg.seat_distil_coef > 0.0
+                       and self.updates % cfg.seat_distil_every == 0 else None)
         t_train = time.perf_counter()
         self.version += 1
         self.updates += 1
@@ -1351,6 +1374,9 @@ class Learner:
         metrics = stats.result()
         if exit_metrics is not None:
             metrics.update(exit_metrics)
+        if seat_distil is not None:
+            metrics["seat_distil"] = seat_distil
+        self._last_ppo_kl = float(metrics["approx_kl"])
         if cfg.kickstart.on:
             metrics["kickstart"] = self._kick_end()
         if self.rules_mode != "mask":
@@ -2359,6 +2385,148 @@ class Learner:
         acc.minibatches += 1
         return float(kl_sum) / den["pol"]
 
+    @torch.no_grad()
+    def _precond_step(self, step_lr: float) -> None:
+        """``p -= step_lr * grad / sqrt(v)`` with PPO's AdamW second moments read-only (no momentum, no state change)."""
+        beta2, eps = self.cfg.betas[1], self.cfg.adam_eps
+        for p in self._params:
+            g = p.grad
+            if g is None:
+                continue
+            st = self.opt.state.get(p)
+            if st is not None and "exp_avg_sq" in st:
+                step_val = float(st["step"])
+                bc2 = max(1e-12, 1.0 - (beta2 ** step_val)) if step_val > 0.0 else 1.0
+                denom = (st["exp_avg_sq"] / bc2).sqrt().add_(eps)
+            else:
+                denom = g.pow(2).mean().sqrt().clamp_min(eps)
+            p.addcdiv_(g, denom, value=-step_lr)
+
+    # ------------------------------------------------------------------ seat distillation (spire.seat_specialists)
+    def set_seat_teachers(self, nets: Mapping[int, nn.Module]) -> None:
+        assert self.replica is None, "seat distillation refuses learner.replica_device"
+        self.seat_teachers = {cid: net.to(self.device).eval().requires_grad_(False) for cid, net in nets.items()}
+
+    def _seat_distil_rows_of(self, samples: Sequence[Any], n_legal: np.ndarray
+                             ) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
+        """This update's distillation rows as ``(character, bucket, rows, seats)`` groups: a seeded uniform draw of
+        steps with a choice, for each one uniformly drawn seat that has at least two actions."""
+        tok = self.tokenizer
+        seat_slot = tok.layout.slot(Ent.ACTION, ActionCol.SEAT)  # type: ignore[attr-defined]
+        rng = np.random.default_rng((self.cfg.seed, self.updates, 0x53656174))
+        pool = np.flatnonzero(n_legal > 1)
+        pool = rng.permutation(pool)[: self.cfg.seat_distil_rows]
+        groups: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
+        for i in pool.tolist():
+            smp = samples[i]
+            counts = np.bincount(smp.raw[smp.types == int(Ent.ACTION), seat_slot].astype(np.int64), minlength=4)
+            seats = np.flatnonzero(counts >= 2)
+            if not len(seats):
+                continue
+            seat = int(rng.choice(seats))
+            char = int(smp.cond[2 + seat])
+            if char in self.seat_teachers:
+                rows, ss = groups.setdefault((char, tok.config.bucket(smp.n_tokens)), ([], []))  # type: ignore[attr-defined]
+                rows.append(i)
+                ss.append(seat)
+        out = []
+        for (char, bucket), (rows, ss) in groups.items():
+            cap = max(1, min(self.cfg.micro_batch, min(self.cfg.micro_tokens or 3072, 3072) // bucket))  # eager: small, no VRAM spill
+            for lo in range(0, len(rows), cap):
+                out.append((char, bucket, np.asarray(rows[lo:lo + cap]), np.asarray(ss[lo:lo + cap])))
+        return out
+
+    def _seat_distil_step(self, samples: Sequence[Any], n_legal: np.ndarray, lr: float) -> dict[str, Any]:
+        """One step on the mean within-seat KL(specialist || student) of a small draw of this update's samples. Same
+        precautions as :meth:`_exit_step` (gradient buffers kept, the capture stream, preconditioned step, KL guard);
+        CAPTURE_LOCK is taken per micro-batch so actor threads can capture in between."""
+        cfg = self.cfg
+        t0 = time.perf_counter()
+        tok = self.tokenizer
+        seat_slot = tok.layout.slot(Ent.ACTION, ActionCol.SEAT)  # type: ignore[attr-defined]
+        verb_slot = tok.layout.slot(Ent.ACTION, ActionCol.VERB)  # type: ignore[attr-defined]
+        groups = self._seat_distil_rows_of(samples, n_legal)
+        n_rows = sum(len(g[2]) for g in groups)
+        if not n_rows:
+            return {"rows": 0}
+        cuda = self.device.type == "cuda"
+        set_to_none = self.stepper is None
+        side = main = None
+        if cuda and self.stepper is not None and self.stepper.graphs:
+            if self.stepper._side is None:
+                self.stepper._side = torch.cuda.Stream(self.device)
+            side, main = self.stepper._side, torch.cuda.current_stream(self.device)
+
+        def on_side(fn: Callable[[], Any]) -> Any:
+            with CAPTURE_LOCK:
+                if side is None or main is None:
+                    return fn()
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    res = fn()
+                main.wait_stream(side)
+                return res
+
+        def forward(char: int, rows: np.ndarray, seats: np.ndarray, train: bool
+                    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+            batch = {k: v.to(self.device, non_blocking=True)
+                     for k, v in tok.collate([samples[int(i)] for i in rows]).items()}
+            seat = action_column(batch, seat_slot)
+            verb = action_column(batch, verb_slot)
+            who = torch.as_tensor(seats, device=self.device)
+            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
+                logits = self.model(batch)["logits"]
+                with torch.no_grad():
+                    t_logits = self.seat_teachers[char](batch)["logits"] if train else logits
+            kl, valid, agree = seat_kl(logits, t_logits, seat, verb, who)
+            return logits.float(), kl, valid, agree, kl.sum() / n_rows
+
+        self.opt.zero_grad(set_to_none=set_to_none)
+        kl_sum: dict[int, list[Tensor]] = {}
+        probe: tuple[int, np.ndarray, np.ndarray, Tensor] | None = None
+        for char, _, rows, seats in groups:
+            def step() -> tuple[Tensor, Tensor]:
+                logits, kl, valid, agree, loss = forward(char, rows, seats, True)
+                loss.backward()
+                return logits.detach(), torch.stack([kl.detach().sum(), valid.sum(), (agree & valid).sum()]).float()
+            before, sums = on_side(step)
+            kl_sum.setdefault(char, []).append(sums)
+            if probe is None or len(rows) > len(probe[1]):
+                probe = (char, rows, seats, before)
+        totals = {c: torch.stack(v).sum(0).tolist() for c, v in kl_sum.items()}
+        n_valid = max(1.0, sum(t[1] for t in totals.values()))
+        out: dict[str, Any] = {
+            "rows": n_rows, "coef": cfg.seat_distil_coef, "kl": sum(t[0] for t in totals.values()) / n_valid,
+            "agree": sum(t[2] for t in totals.values()) / n_valid,
+            "kl_by_character": {tok.vocab["character"].entries[c]: t[0] / max(1.0, t[1])  # type: ignore[attr-defined]
+                                for c, t in sorted(totals.items())}}
+        gn = float(torch.nn.utils.clip_grad_norm_(self._params, cfg.grad_clip))
+        out["grad_norm"] = gn
+        if math.isfinite(gn):
+            self._precond_step(lr * cfg.seat_distil_coef * self._seat_distil_scale)
+            self._ema_step()
+            assert probe is not None
+            char, rows, seats, before = probe
+
+            @torch.no_grad()
+            def moved() -> Tensor:
+                after = forward(char, rows, seats, False)[0]
+                lb, la = legal_uniform_log_probs(before), legal_uniform_log_probs(after)
+                return (torch.where(torch.isfinite(before), lb.exp(), 0.0) * (lb - la)).sum(-1).mean()
+            step_kl = float(on_side(moved))
+            out["step_kl"] = step_kl
+            # accumulated steps outrun the acting policy: PPO's KL to behaviour rises and its early stop kicks in
+            stale = cfg.target_kl is not None and self._last_ppo_kl > 0.5 * cfg.target_kl
+            if stale:
+                self._seat_distil_scale = max(0.01, 0.5 * self._seat_distil_scale)
+            elif step_kl > cfg.seat_distil_max_kl:
+                self._seat_distil_scale = max(0.05, self._seat_distil_scale * max(0.5, cfg.seat_distil_max_kl / step_kl))
+            else:
+                self._seat_distil_scale = min(1.0, self._seat_distil_scale * 1.05)
+        self.opt.zero_grad(set_to_none=set_to_none)
+        out.update(lr_scale=self._seat_distil_scale, ms=(time.perf_counter() - t0) * 1e3)
+        return out
+
     def _exit_step(self, lr: float) -> dict[str, Any]:
         """One bounded ExIt cross-entropy / soft-MPO auxiliary step from teacher shards (never alters PPO CUDA graphs)."""
         assert self._exit_buf is not None and self._exit_rng is not None
@@ -2568,22 +2736,7 @@ class Learner:
         if cfg.exit_precond:
             # Momentum-free Adam-variance-preconditioned ExIt step: reads PPO's exp_avg_sq read-only,
             # never mutates PPO's exp_avg/exp_avg_sq/step, and never coasts on stale PPO momentum.
-            exit_step_lr = lr * cfg.exit_coef * self._exit_lr_scale
-            beta2 = cfg.betas[1]
-            eps = cfg.adam_eps
-            with torch.no_grad():
-                for p in self._params:
-                    g = p.grad
-                    if g is None:
-                        continue
-                    st = self.opt.state.get(p)
-                    if st is not None and "exp_avg_sq" in st:
-                        step_val = float(st["step"])
-                        bc2 = max(1e-12, 1.0 - (beta2 ** step_val)) if step_val > 0.0 else 1.0
-                        denom = (st["exp_avg_sq"] / bc2).sqrt().add_(eps)
-                    else:
-                        denom = g.pow(2).mean().sqrt().clamp_min(eps)
-                    p.addcdiv_(g, denom, value=-exit_step_lr)
+            self._precond_step(lr * cfg.exit_coef * self._exit_lr_scale)
         else:
             saved_lrs = [g["lr"] for g in self.opt.param_groups]
             exit_lr = lr * self._exit_lr_scale

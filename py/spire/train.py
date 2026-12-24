@@ -1540,6 +1540,12 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
                                      cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
                       plan_k=plan_lib.k if plan_lib is not None else 0)
+    if ppo.seat_distil_dir:
+        from .seat_specialists import load_seat_specialists
+        seat_nets, seat_sha = load_seat_specialists(ppo.seat_distil_dir, tok, catalog, cfg.model.config())
+        learner.set_seat_teachers(seat_nets)
+        print(f"seat distillation: {len(seat_nets)} specialists from {ppo.seat_distil_dir} (sha256 {seat_sha[:12]})",
+              flush=True)
     ckpt = run_dir / "ckpt" / "latest.pt"
     src = Path(cfg.resume_from) if cfg.resume_from else ckpt
     if resume and cfg.resume_from and not src.exists():
@@ -2391,7 +2397,7 @@ def _learner_fields(m: dict[str, Any]) -> dict[str, Any]:
             "exit_loss", "exit_buffer_n", "exit_ingested", "exit_evicted", "exit_corrupt_skipped",
             "exit_target_prob_mean", "exit_top1_acc", "exit_step_kl", "exit_grad_norm", "exit_lr_scale",
             "exit_step_ms", "exit_live_n", "exit_legacy_n", "exit_live_share", "exit_live_top1_acc",
-            "exit_active_frac",
+            "exit_active_frac", "seat_distil",
             "plan_v_mean", "plan_v_spread", "plan_teach_bonus_cur", "plan_samples", "plan_teach",
             "plan_lr", "plan_follow_ema", "plan_follow_judged", "plan_teach_released_at", "plan_commit_steps")
     return {k: m[k] for k in keep if k in m}
