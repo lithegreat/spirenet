@@ -245,7 +245,10 @@ class MicroStepper:
         # spire.rules: the learner's live coefficient and metric sums (both or neither: rules_mode != "mask")
         assert (rules_coef is None) == (rules_acc is None)
         self.rules_coef, self.rules_acc = rules_coef, rules_acc
-        self.pool = torch.cuda.graph_pool_handle() if graphs else None
+        self.pool: Any = None
+        self._pin_graph: torch.cuda.CUDAGraph | None = None
+        if graphs:
+            self._new_pool()
         self._caps: dict[tuple[int, int], BatchShape] = {}
         self._res: dict[BatchShape, _Res] = {}
         self.captures = 0
@@ -286,7 +289,18 @@ class MicroStepper:
         for r in self._res.values():
             r.graphs.clear()
         if self.graphs:
-            self.pool = torch.cuda.graph_pool_handle()
+            self._new_pool()
+
+    def _new_pool(self) -> None:
+        """A fresh graph pool holding one tiny graph (as :class:`spire.model.GraphRunner` does): the first captured
+        shape may be superseded while it is the only graph, and a pool without graphs cannot be captured into again
+        (torch 2.11 allocator assert)."""
+        with torch.cuda.device(self.device):
+            pin = torch.zeros(1, device=self.device)
+            side = torch.cuda.Stream(self.device)
+            pool, graph = torch.cuda.graph_pool_handle(), torch.cuda.CUDAGraph()
+            capture_graph(graph, lambda: pin.add_(0), pool=pool, stream=side)
+        self._pin, self.pool, self._pin_graph = pin, pool, graph
 
     # ------------------------------------------------------------------ shapes / buffers
     def shape_for(self, nat: BatchShape, cap: int) -> BatchShape:
