@@ -799,7 +799,11 @@ class ForkSnapshotBank:
         avail = [i for i, e in enumerate(self._entries) if not e.forking]
         if not avail:
             return None, False, stale
-        pick_i = avail[int(rng.integers(len(avail)))]
+        if self.cfg.rloo_alpha > 0.0 and len(avail) > 1:
+            # Cluster sibling replays of the same snapshot together so they land in the same learner batch for RLOO.
+            pick_i = min(avail, key=lambda i: (-self._entries[i].replays, self._entries[i].seq))
+        else:
+            pick_i = avail[int(rng.integers(len(avail)))]
         entry = self._entries[pick_i]
         assert not entry.seed or entry.seed not in self.exclude, \
             f"eval-panel seed {entry.seed!r} leaked into ForkSnapshotBank"

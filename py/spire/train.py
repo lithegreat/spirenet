@@ -181,6 +181,12 @@ class ModelSection:
     silent_control_v2: bool = False  # zero-init SilentControlV2 module (False = off)
     necro_control_v1: bool = False  # zero-init NecroControlV1 module (False = off)
     necro_control_v2: bool = False  # zero-init NecroControlV2 module (False = off)
+    regent_control_v1: bool = False  # zero-init RegentControlV1 module (False = off)
+    orb_control_v1: bool = False  # zero-init Defect OrbControlV1 module (False = off)
+    defect_detail_v1: bool = False  # zero-init DefectDetailV1 module (False = off)
+    ironclad_control_v1: bool = False  # zero-init IroncladControlV1 module (False = off)
+    ironclad_control_v2: bool = False  # zero-init IroncladControlV2 module (False = off)
+    fool_control_v1: bool = False  # zero-init FoolControlV1 module (False = off)
 
     def config(self) -> ModelConfig:
         config = self.override if self.override is not None else PRESETS[self.preset]
@@ -206,6 +212,12 @@ class ModelSection:
         config = dataclasses.replace(config, silent_control_v2=True) if self.silent_control_v2 else config
         config = dataclasses.replace(config, necro_control_v1=True) if self.necro_control_v1 else config
         config = dataclasses.replace(config, necro_control_v2=True) if self.necro_control_v2 else config
+        config = dataclasses.replace(config, regent_control_v1=True) if self.regent_control_v1 else config
+        config = dataclasses.replace(config, orb_control_v1=True) if self.orb_control_v1 else config
+        config = dataclasses.replace(config, defect_detail_v1=True) if self.defect_detail_v1 else config
+        config = dataclasses.replace(config, ironclad_control_v1=True) if self.ironclad_control_v1 else config
+        config = dataclasses.replace(config, ironclad_control_v2=True) if self.ironclad_control_v2 else config
+        config = dataclasses.replace(config, fool_control_v1=True) if self.fool_control_v1 else config
         assert self.critic is None or config.critic is None, "model.critic and model.override.critic: set one"
         config = dataclasses.replace(config, critic=self.critic) if self.critic is not None else config
         if self.value_bins != 0:
@@ -888,6 +900,16 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
         del d["model"]["crystal_mech"]
     if not cfg.model.class_deck_mech:
         del d["model"]["class_deck_mech"]
+    for _rc_key in (
+        "regent_control_v1",
+        "orb_control_v1",
+        "defect_detail_v1",
+        "ironclad_control_v1",
+        "ironclad_control_v2",
+        "fool_control_v1",
+    ):
+        if not getattr(cfg.model, _rc_key):
+            del d["model"][_rc_key]
     if cfg.model.override is not None:
         if cfg.model.override.critic is None:
             del d["model"]["override"]["critic"]

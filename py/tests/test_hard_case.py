@@ -314,10 +314,17 @@ def test_hard_case_config_validation_and_roundtrip(tmp_path: Path) -> None:
             ))
     else:
         check_hard_case(TrainConfig(
-            run_name="ok_linux_pipe",
+            run_name="ok_linux_pipe_rloo",
             hosts=HostSection(transport="pipe"),
-            hard_case=HardCaseConfig(mode="midrun_fork", p_hard=0.5),
+            hard_case=HardCaseConfig(mode="midrun_fork", p_hard=0.25, rloo_alpha=0.5),
         ))
+    # When rloo_alpha > 0, ForkSnapshotBank clusters sibling replays of one snapshot before moving to the next
+    bank = ForkSnapshotBank(HardCaseConfig(mode="midrun_fork", p_hard=0.25, max_replays=3, rloo_alpha=0.5))
+    bank.commit(10, fork_floor=30, added_version=1, seed="AAAAAAAAAAAA")
+    bank.commit(11, fork_floor=32, added_version=1, seed="BBBBBBBBBBBB")
+    rng = np.random.default_rng(0)
+    picked = [bank.sample(rng, current_version=1)[0].slot_idx for _ in range(3)]  # type: ignore[union-attr]
+    assert picked == [10, 10, 10]
     with pytest.raises(AssertionError, match="ELIDE_UNCHANGED"):
         check_hard_case(TrainConfig(
             run_name="bad_elide",
