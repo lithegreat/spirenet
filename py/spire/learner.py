@@ -37,6 +37,7 @@ import copy
 import json
 import math
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field, replace
@@ -445,6 +446,110 @@ def _weight_version(path: Path) -> int:
     return int(path.stem.split("-", 1)[1])
 
 
+class _InMemoryState:
+    """Contiguous snapshot of a model state dict (on GPU or CPU) for zero-disk in-process handoff.
+
+    Groups parameters/buffers by dtype into one contiguous buffer so publishing and loading each
+    execute in a single copy per dtype, preserving target tensor addresses (CUDA-graph safe).
+    """
+
+    def __init__(self, state: Mapping[str, Tensor]) -> None:
+        self.keys = list(state)
+        self.groups: list[tuple[Tensor, list[tuple[str, int, int, torch.Size]]]] = []
+        by_dtype: dict[tuple[torch.device, torch.dtype], list[tuple[str, Tensor]]] = {}
+        has_cuda = False
+        for k, v in state.items():
+            t = v.detach()
+            if t.device.type == "cuda":
+                has_cuda = True
+            by_dtype.setdefault((t.device, t.dtype), []).append((k, t))
+        for (_dev, _dt), items in by_dtype.items():
+            flat = torch.cat([t.reshape(-1) for _, t in items]).clone()
+            spans: list[tuple[str, int, int, torch.Size]] = []
+            off = 0
+            for k, t in items:
+                n = t.numel()
+                spans.append((k, off, n, t.shape))
+                off += n
+            self.groups.append((flat, spans))
+        self.event: torch.cuda.Event | None = None
+        if has_cuda and torch.cuda.is_available():
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream())
+            self.event = ev
+
+    @torch.no_grad()
+    def load_into(self, module: nn.Module) -> None:
+        if self.event is not None and torch.cuda.is_available():
+            torch.cuda.current_stream().wait_event(self.event)
+        dst = module.state_dict(keep_vars=True)
+        if set(dst) != set(self.keys):
+            missing, extra = set(dst) - set(self.keys), set(self.keys) - set(dst)
+            raise KeyError(f"state keys differ: missing {sorted(missing)[:5]}, unexpected {sorted(extra)[:5]}")
+        for buf, spans in self.groups:
+            dev = dst[spans[0][0]].device
+            src = buf if buf.device == dev else buf.to(dev, non_blocking=True)
+            for k, off, n, shape in spans:
+                t = dst[k].data
+                if t.shape != shape:
+                    raise ValueError(f"{k}: shape {tuple(shape)} != {tuple(t.shape)}")
+                t.copy_(src[off:off + n].view(shape), non_blocking=True)
+
+    def to_state_dict(self) -> dict[str, Tensor]:
+        out: dict[str, Tensor] = {}
+        for buf, spans in self.groups:
+            for k, off, n, shape in spans:
+                out[k] = buf[off:off + n].view(shape).clone()
+        return {k: out[k] for k in self.keys}
+
+
+class InMemoryWeightBridge(WeightPublisher, WeightSource):
+    """Zero-disk in-process weight bridge for ``topology == 'threads'``.
+
+    Replaces ``FileWeightPublisher`` / ``FileWeightSource`` when learner and actor share a process:
+    avoids GPU->CPU copies, ``torch.save``/``torch.load`` disk I/O, and 2 s polling lag by handing
+    over a contiguous device (or CPU) snapshot guarded by a CUDA event and a condition variable.
+    """
+
+    accepts_device_tensors = True
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._version = -1
+        self._snap: _InMemoryState | None = None
+
+    def publish(self, state_dict: Mapping[str, Tensor], version: int) -> None:
+        snap = _InMemoryState(state_dict)
+        with self._cond:
+            self._version = int(version)
+            self._snap = snap
+            self._cond.notify_all()
+
+    def latest_version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def poll_snapshot(self, have_version: int) -> tuple[int, _InMemoryState] | None:
+        with self._lock:
+            if self._snap is None or self._version <= have_version:
+                return None
+            return self._version, self._snap
+
+    def wait_for_newer(self, have_version: int, timeout: float) -> bool:
+        with self._cond:
+            if self._version > have_version:
+                return True
+            self._cond.wait(timeout=max(0.0, float(timeout)))
+            return self._version > have_version
+
+    def poll(self, have_version: int) -> tuple[int, dict[str, Tensor]] | None:
+        got = self.poll_snapshot(have_version)
+        if got is None:
+            return None
+        return got[0], got[1].to_state_dict()
+
+
 class FileWeightSource(WeightSource):
     def __init__(self, directory: str | Path) -> None:
         self.dir = Path(directory)
@@ -620,6 +725,13 @@ def _param_groups(
         "necro_control_v2.",
         "silent_control_v1.",
         "silent_control_v2.",
+        "regent_control_v1.",
+        "regent_control_v2.",
+        "orb_control_v1.",
+        "defect_detail_v1.",
+        "ironclad_control_v1.",
+        "ironclad_control_v2.",
+        "fool_control_v1.",
     )
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -2826,6 +2938,10 @@ class Learner:
     def publish(self) -> None:
         if self.publisher is None:
             raise RuntimeError("no publisher configured")
+        if getattr(self.publisher, "accepts_device_tensors", False):
+            src = self.ema if self.acting_weights == "ema" else self.model
+            self.publisher.publish(src.state_dict(), self.version)
+            return
         self.publisher.publish(self.acting_state_dict(), self.version)
 
     def state(self) -> dict[str, Any]:

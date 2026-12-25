@@ -184,3 +184,36 @@ def test_actor_over_pipes_accounting_crash_and_hang(tmp_path: Path) -> None:
         for h in hosts:
             h.close()
     assert mux._closed
+
+
+def test_posix_mux_wake_unblocks_poll_immediately() -> None:
+    import time
+
+    mux = PosixPipeMux()
+    try:
+        t0 = time.monotonic()
+
+        def waker() -> None:
+            time.sleep(0.03)
+            mux.wake()
+
+        th = threading.Thread(target=waker)
+        th.start()
+        mux.poll(5.0)
+        elapsed = time.monotonic() - t0
+        th.join()
+        assert elapsed < 0.5, f"wake() did not interrupt epoll.poll: elapsed={elapsed:.3f}s"
+    finally:
+        mux.close()
+
+
+def test_check_hard_case_allows_linux_pipe_transport() -> None:
+    from spire.hard_case import HardCaseConfig
+    from spire.train import HostSection, TrainConfig, check_hard_case
+
+    cfg = TrainConfig(
+        run_name="hc_pipe",
+        hosts=HostSection(real=False, transport="pipe"),
+        hard_case=HardCaseConfig(mode="mixed", p_hard=0.25, p_fork=0.8),
+    )
+    check_hard_case(cfg)

@@ -524,11 +524,24 @@ class PosixPipeMux:
         self._ep = select.epoll()  # type: ignore[attr-defined]  # Linux only
         self._in = select.EPOLLIN  # type: ignore[attr-defined]
         self._conns: dict[int, PosixPipeConn] = {}  # stdout read fd -> conn
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)  # type: ignore[attr-defined]  # POSIX only
+        os.set_blocking(self._wake_w, False)  # type: ignore[attr-defined]  # POSIX only
+        self._ep.register(self._wake_r, self._in)
         self._closed = False
         self.wait_ns = 0  # ns in blocking or empty epoll waits (cumulative)
         self.writes_pending = 0
 
     native = False
+
+    def wake(self) -> None:
+        """Thread-safe wake-up for another thread (e.g. ``GymPool``) pushing into ``Actor.q``."""
+        if self._closed:
+            return
+        try:
+            os.write(self._wake_w, b"\x01")
+        except (BlockingIOError, OSError):
+            pass
 
     def open(self, tag: str, sink: Sink) -> "PosixPipeConn":
         if self._closed:
@@ -555,18 +568,30 @@ class PosixPipeMux:
         if not events or timeout > 0:
             self.wait_ns += time.perf_counter_ns() - t0
         conns = self._conns
+        wake_r = self._wake_r
+        handled = 0
         for fd, _ in events:
+            if fd == wake_r:
+                try:
+                    os.read(wake_r, 4096)
+                except BlockingIOError:
+                    pass
+                continue
             conn = conns.get(fd)
             if conn is not None:  # None: closed by an earlier sink in this batch
                 self._read(conn)
-        return len(events)
+                handled += 1
+        return handled
 
     def _read(self, conn: "PosixPipeConn") -> None:
         if conn.have == len(conn.buf):  # a message larger than the buffer: grow it
             nb = bytearray(max(2 * len(conn.buf), conn.have + READ_BUFFER))
             nb[: conn.have] = conn.buf[: conn.have]
             conn.buf, conn.view = nb, memoryview(nb)
-        n = os.readv(conn.key, [conn.view[conn.have:]])  # type: ignore[attr-defined]  # POSIX only
+        try:
+            n = os.readv(conn.key, [conn.view[conn.have:]])  # type: ignore[attr-defined]  # POSIX only
+        except BlockingIOError:
+            return
         if n == 0:
             self._fail(conn, EOF)
             return
@@ -616,10 +641,19 @@ class PosixPipeMux:
         """Close every connection and the epoll instance. Idempotent."""
         if self._closed:
             return
+        self._closed = True
         for conn in list(self._conns.values()):
             self._close(conn)
+        try:
+            self._ep.unregister(self._wake_r)
+        except OSError:
+            pass
+        for fd in (self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         self._ep.close()
-        self._closed = True
 
     @property
     def n_open(self) -> int:

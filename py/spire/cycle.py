@@ -247,12 +247,8 @@ def _owned_seat_relic_ids(frame: Frame, seat_idx: int) -> set[int]:
     relics = frame.table(Table.RELICS)
     if len(relics) == 0:
         return set()
-    z_owned = int(ItemZone.OWNED)
-    return {
-        int(relics[r, int(RelicCol.RELIC_ID)])
-        for r in range(len(relics))
-        if int(relics[r, int(RelicCol.ZONE)]) == z_owned and int(relics[r, int(RelicCol.SEAT)]) == seat_idx
-    }
+    held = (relics[:, int(RelicCol.ZONE)] == int(ItemZone.OWNED)) & (relics[:, int(RelicCol.SEAT)] == seat_idx)
+    return set(relics[held, int(RelicCol.RELIC_ID)].tolist())
 
 
 def _drinkable_entropic_potion_rows(frame: Frame, entropic_brew_id: int) -> set[int]:
@@ -295,7 +291,7 @@ def dominated_potion_discard_rows(
     acts = frame.actions
     if len(acts) == 0:
         return []
-    disc_action_rows = [int(row) for row in np.flatnonzero(acts[:, ActionCol.VERB] == Verb.DISCARD_POTION)]
+    disc_action_rows: list[int] = np.flatnonzero(acts[:, int(ActionCol.VERB)] == int(Verb.DISCARD_POTION)).tolist()
     if not disc_action_rows or len(disc_action_rows) >= frame.n_actions:
         return []
 

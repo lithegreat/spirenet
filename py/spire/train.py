@@ -72,7 +72,17 @@ from .host import Host, HostConfig, HostProcess, real_host_spec
 from .inputs2_migration import KEYS as INPUTS2_KEYS, config_before
 from .ipc import Conn, RingSpec, ShmRing, take_ring_stats
 from .kickstart import load_teacher
-from .learner import FileWeightPublisher, FileWeightSource, Learner, PPOConfig, Prepared, _EXIT_CONFIG_DEFAULTS
+from .learner import (
+    FileWeightPublisher,
+    FileWeightSource,
+    InMemoryWeightBridge,
+    Learner,
+    PPOConfig,
+    Prepared,
+    WeightPublisher,
+    WeightSource,
+    _EXIT_CONFIG_DEFAULTS,
+)
 from .metrics import (
     COUNTED,
     FAILURES,
@@ -742,7 +752,8 @@ def check_hard_case(cfg: TrainConfig) -> None:
         assert not cfg.practice.enabled, "hard_case midrun_fork/mixed cannot be combined with practice.enabled"
         assert not (cfg.ppo.kickstart.on and cfg.ppo.kickstart.phase == 0), \
             "hard_case midrun_fork/mixed is refused in kickstart phase 0"
-        assert cfg.hosts.transport == "stdio", "hard_case midrun_fork/mixed requires the stdio host transport"
+        assert cfg.hosts.transport == "stdio" or (cfg.hosts.transport == "pipe" and sys.platform == "linux"), \
+            "hard_case midrun_fork/mixed requires the stdio host transport (or Linux epoll 'pipe' transport)"
         assert not cfg.actor.reset_flags & int(ResetFlag.ELIDE_UNCHANGED), \
             "hard_case midrun_fork/mixed requires complete frames (no ELIDE_UNCHANGED)"
         if cfg.hosts.real:
@@ -843,6 +854,10 @@ def config_dict(cfg: TrainConfig) -> dict[str, Any]:
             del d["hard_case"]["seed_min_floor"]
         if not hc.seed_floor_priority:
             del d["hard_case"]["seed_floor_priority"]
+        if hc.rloo_alpha == 0.0:
+            del d["hard_case"]["rloo_alpha"]
+        if not hc.rloo_sibling_barrier:
+            del d["hard_case"]["rloo_sibling_barrier"]
     if not cfg.random_ban.on:
         del d["random_ban"]
     if cfg.model.critic is None:  # a run without the critic has the config.json of tree p4
@@ -1221,7 +1236,7 @@ def _process_entry(fn: Any, *args: Any) -> None:
 
 
 def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, device: torch.device, slot: int,
-                  incarnation: int) -> TorchPolicy:
+                  incarnation: int, *, weight_source: WeightSource | None = None) -> TorchPolicy:
     """The policy an actor acts with: the run's own network fed by the learner's published weights, or in kickstart
     phase 0 (notes/solo/kickstart-spec-v2.md 1) the TEACHER - the network of the teacher checkpoint's own model config
     with its EMA weights (asserted to be fed what the run feeds, :func:`spire.kickstart.load_teacher`), never replaced;
@@ -1233,8 +1248,9 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
         net = load_teacher(ks.teacher, tok, catalog, cfg.model.config())[0].to(device)
     else:
         net = build_net(cfg, tok, catalog).to(device)
+    src = weight_source if weight_source is not None else FileWeightSource(cfg.run_dir / "weights")
     return TorchPolicy(net, tok, mode="sample", temperature=a.temperature, use_graphs=a.use_graphs,
-                       weights=FileWeightSource(cfg.run_dir / "weights"), poll_interval=a.weight_poll_interval,
+                       weights=src, poll_interval=a.weight_poll_interval,
                        seed=(cfg.seed << 16) + (slot << 8) + incarnation,
                        high_priority=cfg.topology == "threads", exploration_by_kind=cfg.ppo.exploration_by_kind,
                        exploration_choice_uniform=cfg.ppo.exploration_choice_uniform,
@@ -1245,7 +1261,8 @@ def acting_policy(cfg: TrainConfig, tok: Tokenizer, catalog: Catalog | None, dev
 
 
 def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tuple[RingSpec, Conn] | SegmentRing,
-               msg_q: Any, stop: Any, beat: Any, backlog: Any = None) -> None:
+               msg_q: Any, stop: Any, beat: Any, backlog: Any = None,
+               weight_source: WeightSource | None = None) -> None:
     """One actor: E hosts, GPU inference, rollout recording -> learner (shm ring or shared ring)."""
     cfg = build(TrainConfig, cfg_d)
     check_practice(cfg)
@@ -1281,7 +1298,7 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
     if a.compile:
         import torch._dynamo as dynamo  # not "import torch._dynamo": that makes torch a local name of the function
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
-    policy = acting_policy(cfg, tok, catalog, device, slot, incarnation)
+    policy = acting_policy(cfg, tok, catalog, device, slot, incarnation, weight_source=weight_source)
     ring: ShmRing | None = None
     hosts: list[Host] = []
     try:
@@ -1465,13 +1482,14 @@ def actor_main(cfg_d: dict[str, Any], slot: int, incarnation: int, channel: tupl
 
 
 def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
-                 stop: Any, resume: bool, backlog: Any = None, beat: Any = None) -> None:
+                 stop: Any, resume: bool, backlog: Any = None, beat: Any = None,
+                 weight_publisher: WeightPublisher | None = None) -> None:
     """The learner; any exception is reported to the supervisor (``learner_error`` with the traceback) and a
     best-effort ``ckpt/crash-u<updates>.pt`` is written before the process exits non-zero (the supervisor then
     stops the run; ``--resume`` continues from ``ckpt/latest.pt``)."""
     state: dict[str, Any] = {}
     try:
-        _learner_loop(cfg_d, channels, msg_q, stop, resume, backlog, beat, state)
+        _learner_loop(cfg_d, channels, msg_q, stop, resume, backlog, beat, state, weight_publisher)
     except BaseException as e:
         import traceback
         crash = ""
@@ -1493,7 +1511,8 @@ def learner_main(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | 
 
 
 def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] | SegmentRing, msg_q: Any,
-                  stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any]) -> None:
+                  stop: Any, resume: bool, backlog: Any, beat: Any, state: dict[str, Any],
+                  weight_publisher: WeightPublisher | None = None) -> None:
     cfg = build(TrainConfig, cfg_d)
     check_pipeline(cfg)
     check_dual(cfg)
@@ -1527,9 +1546,10 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
         dynamo.config.recompile_limit = max(dynamo.config.recompile_limit, 64)
     teacher, teacher_sha256 = (load_teacher(ppo.kickstart.teacher, tok, catalog, cfg.model.config())
                                if ppo.kickstart.on else (None, ""))
+    pub = weight_publisher if weight_publisher is not None else FileWeightPublisher(run_dir / "weights", keep=3)
     learner = Learner(net, tok, ppo, device=device,
                       size_fn=lambda s: tok.config.bucket(s.n_tokens),
-                      publisher=FileWeightPublisher(run_dir / "weights", keep=3), fast=ls.fast,
+                      publisher=pub, fast=ls.fast,
                       graphs=ls.cuda_graphs, compile_model=ls.compile, teacher=teacher, teacher_sha256=teacher_sha256,
                       release_file=run_dir / "KICK_RELEASE" if ppo.kickstart.on else None,
                       replica_device=ls.replica_device or None, acting_weights=ls.acting_weights,
@@ -1538,7 +1558,8 @@ def _learner_loop(cfg_d: dict[str, Any], channels: list[tuple[RingSpec, Conn]] |
                       confident_policy_only=ls.confident_policy_only,
                       confident_unbiased_mode=ls.confident_unbiased_mode,
                       rloo_alpha=max(cfg.practice.rloo_alpha if cfg.practice.enabled else 0.0,
-                                     cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0),
+                                     cfg.constructed.rloo_alpha if cfg.constructed.enabled else 0.0,
+                                     cfg.hard_case.rloo_alpha if cfg.hard_case.on else 0.0),
                       plan_k=plan_lib.k if plan_lib is not None else 0)
     if ppo.seat_distil_dir:
         from .seat_specialists import load_seat_specialists
@@ -2697,6 +2718,7 @@ class Supervisor:
         cfg_d = config_dict(cfg)
         ring = SegmentRing(cfg.learner.ring_capacity_samples)
         backlog = RingBacklog(ring)
+        weights_bridge = InMemoryWeightBridge()
         lbeat = Beat()
         errors: list[BaseException] = []
 
@@ -2708,9 +2730,10 @@ class Supervisor:
                 stop.set()
 
         learner = threading.Thread(target=guarded, args=(learner_main, cfg_d, ring, msg_q, stop, self.resume, backlog,
-                                                         lbeat), name="learner", daemon=True)
+                                                         lbeat, weights_bridge), name="learner", daemon=True)
         learner.start()
-        actors = [threading.Thread(target=guarded, args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, Beat(), backlog),
+        actors = [threading.Thread(target=guarded, args=(actor_main, cfg_d, i, 0, ring, msg_q, stop, Beat(), backlog,
+                                                         weights_bridge),
                                    name=f"actor{i}", daemon=True) for i in range(cfg.actor.actors)]
         for a in actors:
             a.start()

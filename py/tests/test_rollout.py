@@ -464,3 +464,58 @@ def test_ring_threaded_producer() -> None:
         taken.extend(got)
     th.join()
     assert [s.version_min for s in taken] == list(range(20))
+
+
+def test_rollout_add_batch_matches_add_step_exactly() -> None:
+    from spire.rewards import Facts, RewardConfig, RoomIds
+    from spire.schema import Kind, MsgType, Result
+
+    rooms = RoomIds(elite=1, boss=2)
+    rcfg = RewardConfig()
+    segs_a: list[Segment] = []
+    segs_b: list[Segment] = []
+    sa = RolloutStore(segs_a.append, rooms, config=RolloutConfig(segment_len=3), rewards=rcfg,
+                      beh_temp=True, beh_max_prob=True)
+    sb = RolloutStore(segs_b.append, rooms, config=RolloutConfig(segment_len=3), rewards=rcfg,
+                      beh_temp=True, beh_max_prob=True)
+    for eid in (0, 1, 2):
+        sa.begin_episode(eid, (4, 5), ascension=10)
+        sb.begin_episode(eid, (4, 5), ascension=10)
+
+    for step in range(5):
+        eids = [0, 1, 2]
+        facts = [
+            Facts(int(MsgType.OBS), int(Result.IN_PROGRESS), int(Kind.COMBAT), 1 + step, 0, True,
+                  max(0.1, 1.0 - 0.1 * step), 4 + eid, False)
+            for eid in eids
+        ]
+        samples = [f"s{eid}_{step}" for eid in eids]
+        acts = [step % 3 for _ in eids]
+        lps = [-0.5 - 0.1 * eid for eid in eids]
+        vals = [0.2 + 0.05 * step for _ in eids]
+        bts = [0.78] * 3
+        mps = [0.85 - 0.05 * eid for eid in eids]
+        for k in range(3):
+            sa.add_step(eids[k], facts[k], samples[k], acts[k], lps[k], vals[k], 7,
+                        beh_temp=bts[k], beh_max_prob=mps[k])
+        n_add = sb.add_batch(eids, facts, samples, acts, lps, vals, 7,
+                             beh_temps=bts, beh_max_probs=mps)
+        assert n_add == 3
+
+    term = Facts(int(MsgType.TERMINAL), int(Result.WIN), int(Kind.COMBAT), 10, 2, True, 0.5, 0, False, 0, 1)
+    for eid in (0, 1, 2):
+        sa.end_episode(eid, term)
+        sb.end_episode(eid, term)
+
+    assert len(segs_a) == len(segs_b) > 0
+    for a, b in zip(segs_a, segs_b):
+        assert a.samples == b.samples
+        np.testing.assert_array_equal(a.actions, b.actions)
+        np.testing.assert_allclose(a.logp, b.logp)
+        np.testing.assert_allclose(a.values, b.values)
+        np.testing.assert_allclose(a.rewards, b.rewards)
+        assert a.beh_temp is not None and b.beh_temp is not None
+        np.testing.assert_allclose(a.beh_temp, b.beh_temp)
+        assert a.beh_max_prob is not None and b.beh_max_prob is not None
+        np.testing.assert_allclose(a.beh_max_prob, b.beh_max_prob)
+

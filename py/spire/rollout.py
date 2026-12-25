@@ -632,6 +632,115 @@ class RolloutStore:
             self._force_release(tr)
         return True
 
+    def add_batch(
+        self,
+        env_ids: Sequence[int],
+        facts_list: Sequence[Facts],
+        samples: Sequence[Any],
+        actions: Sequence[int],
+        logps: Sequence[float],
+        values: Sequence[float],
+        policy_version: int,
+        advices: Sequence[tuple[int, float] | None] | None = None,
+        judgeds: Sequence[tuple[int, int] | None] | None = None,
+        *,
+        tastes: Sequence[tuple[float, float]] | None = None,
+        beh_temps: Sequence[float] | None = None,
+        beh_max_probs: Sequence[float] | None = None,
+        critics: Sequence[tuple[NDArray[np.float32], NDArray[np.int16]]] | None = None,
+    ) -> int:
+        """Batch counterpart of :meth:`add_step` for one actor inference group.
+
+        Performs schema/mode assertions and reads the wall clock once per batch instead of per step,
+        eliminating per-row dict/kwargs overhead while preserving exact segment sealing and overflow
+        semantics. Returns the number of steps recorded.
+        """
+        n = len(env_ids)
+        if not n:
+            return 0
+        advice_on, judged_on = self.advice, self.judged
+        taste_on, bt_on, mp_on, crit_on = self.taste, self.beh_temp, self.beh_max_prob, self.critic
+        assert (advices is not None) == advice_on, "advice record given iff the store records advice"
+        assert (judgeds is not None) == judged_on, "habit-rule record given iff the store records it"
+        assert (tastes is not None) == taste_on, "taste record given iff the store records it"
+        assert (beh_temps is not None) == bt_on, "behaviour temperature given iff the store records it"
+        assert (beh_max_probs is not None) == mp_on, "behaviour max_prob given iff the store records it"
+        assert (critics is not None) == crit_on, "critic record given iff the store records it"
+        tracks = self._tracks
+        cfg = self.cfg
+        seg_len = cfg.segment_len
+        keep_boot = cfg.keep_bootstrap_sample
+        max_pend = cfg.max_pending_steps
+        ver = int(policy_version)
+        now = _time()
+        added = 0
+        for k in range(n):
+            eid = env_ids[k]
+            tr = tracks.get(eid)
+            if tr is None:
+                raise RuntimeError(f"env {eid}: no open episode")
+            assert not tr.scout, "a scout's steps are add_scout_step"
+            fa = facts_list[k]
+            if fa.msg_type == _TERMINAL:
+                raise ValueError("add_batch with a TERMINAL frame; use end_episode")
+            if fa.overflow:
+                self.abort_episode(eid, "overflow")
+                continue
+            op = tr.open
+            smp = samples[k]
+            val = float(values[k])
+            crit_item = critics[k] if crit_on else None  # type: ignore[index]
+            if crit_item is not None:
+                assert crit_item[0].shape == (3,) and crit_item[1].shape == (2 + self.critic_k,) and crit_item[1].dtype == np.int16
+            if len(op.actions) == seg_len:
+                tr.pending.append(
+                    op.seal(
+                        tr.meta, SegmentEnd.CUT, val, smp if keep_boot else None,
+                        advice_on, judged_on, taste_on, bt_on,
+                        critic=crit_on, boot_c=None if crit_item is None else crit_item[0],
+                        beh_max_prob=mp_on,
+                    )
+                )
+                tr.open = op = _Open(tr.n_steps)
+            if not op.actions:
+                op.t_first = now
+            op.t_last = now
+            op.samples.append(smp)
+            op.actions.append(int(actions[k]))
+            op.logp.append(float(logps[k]))
+            op.values.append(val)
+            op.kinds.append(fa.kind)
+            op.n_legal.append(fa.n_actions)
+            op.versions.append(ver)
+            if advice_on:
+                adv_item = advices[k]  # type: ignore[index]
+                assert adv_item is not None, "advice record given iff the store records advice"
+                op.advice_row.append(adv_item[0])
+                op.advice_hp.append(adv_item[1])
+            if judged_on:
+                jud_item = judgeds[k]  # type: ignore[index]
+                assert jud_item is not None, "habit-rule record given iff the store records it"
+                op.advice_rule.append(jud_item[0])
+                op.advice_sign.append(jud_item[1])
+            if taste_on:
+                t_item = tastes[k]  # type: ignore[index]
+                op.t_keep.append(t_item[0])
+                op.t_add.append(t_item[1])
+            if bt_on:
+                op.beh_temp.append(beh_temps[k])  # type: ignore[index]
+            if mp_on:
+                op.beh_max_prob.append(float(beh_max_probs[k]))  # type: ignore[index]
+            if crit_item is not None:
+                op.values_c.append(crit_item[0])
+                op.crit.append(crit_item[1])
+            tr.facts.append(fa)
+            tr.n_steps += 1
+            tr.stats.steps_added += 1
+            added += 1
+            if tr.pending and tr.n_steps - tr.released > max_pend:
+                self._force_release(tr)
+        return added
+
     def add_scout_step(self, env_id: int, facts: Facts) -> bool:
         """A scout's decision (practice v1.1): only its facts are kept (the prefix of its children's episodes).
         False: the frame overflowed and the episode was dropped."""

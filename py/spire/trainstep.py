@@ -41,7 +41,7 @@ from .distributions import (batch_choice_keys, batch_potion_mask, choice_uniform
                             kind_coefficients, legal_uniform_log_probs, potion_mix_log_probs, uniform_cross_entropy)
 from .kickstart import distil_sums, kick_loss, smooth_table
 from .critic import empty_crit
-from .model import CAPTURE_LOCK, SpireNet, capture_graph, hl_gauss_probs, packed_layout, packed_views
+from .model import CAPTURE_LOCK, SpireNet, capture_graph, compile_spire_net, hl_gauss_probs, packed_layout, packed_views
 from .rules import teach_loss
 from .schema import ActionCol
 from .taste import taste_log_prob
@@ -208,7 +208,7 @@ class MicroStepper:
         # torch.compile of the forward (dynamic shapes; the loss stays eager). Compiling inside a graph capture is not
         # allowed, so with graphs every capture is preceded by an eager warm-up step (which may recompile).
         self.compiled = compile_model
-        self.fwd: nn.Module = torch.compile(model, dynamic=True) if compile_model else model  # type: ignore[assignment]
+        self.fwd: nn.Module = compile_spire_net(model) if compile_model else model
         # a critic learner's forward: ``forward_critic`` (torch.compile wraps ``forward`` only, so the critic entry is
         # compiled on its own; tree p7)
         self.fwd_critic: Any = ((torch.compile(model.forward_critic, dynamic=True) if compile_model  # type: ignore[operator]
@@ -687,7 +687,8 @@ class MicroStepper:
         # it if another entire reserved working set fits, including a process cap.
         free, total = torch.cuda.mem_get_info(self.device)
         reserved = torch.cuda.memory_reserved(self.device)
-        limit = torch.cuda.get_per_process_memory_fraction(self.device) * total
+        index = torch.cuda.current_device() if self.device.index is None else self.device.index
+        limit = torch.cuda.get_per_process_memory_fraction(index) * total
         return min(free, limit - reserved) < reserved
 
     def stats(self) -> dict[str, Any]:

@@ -233,3 +233,46 @@ def test_ema_warmup_schedule_reaches_the_configured_decay() -> None:
     for t in range(520):
         keep *= 1 - ema_weight(0.998, t)
     assert keep < 1e-3 and 0.998 ** 520 > 0.35
+
+
+def test_in_memory_weight_bridge_publishes_and_wakes() -> None:
+    import threading
+    import time
+    from spire.learner import InMemoryWeightBridge
+
+    bridge = InMemoryWeightBridge()
+    assert bridge.latest_version() == -1
+    assert bridge.poll_snapshot(-1) is None
+
+    src = torch.nn.Linear(4, 3)
+    dst = torch.nn.Linear(4, 3)
+    with torch.no_grad():
+        src.weight.fill_(1.25)
+        src.bias.fill_(-0.5)
+        dst.weight.zero_()
+        dst.bias.zero_()
+
+    woke = []
+
+    def waiter() -> None:
+        t0 = time.monotonic()
+        ok = bridge.wait_for_newer(-1, timeout=5.0)
+        woke.append((ok, time.monotonic() - t0))
+
+    th = threading.Thread(target=waiter)
+    th.start()
+    time.sleep(0.02)
+    bridge.publish(src.state_dict(), version=7)
+    th.join(timeout=2.0)
+
+    assert len(woke) == 1 and woke[0][0] is True and woke[0][1] < 0.5
+    got = bridge.poll_snapshot(-1)
+    assert got is not None and got[0] == 7
+    # Mutating source afterwards must not corrupt published snapshot
+    with torch.no_grad():
+        src.weight.fill_(99.0)
+    got[1].load_into(dst)
+    assert torch.allclose(dst.weight, torch.full_like(dst.weight, 1.25))
+    assert torch.allclose(dst.bias, torch.full_like(dst.bias, -0.5))
+    assert bridge.poll_snapshot(7) is None
+

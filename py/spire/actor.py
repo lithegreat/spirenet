@@ -129,6 +129,7 @@ from .model import (
     SpireNet,
     batch_fast_flags_from_encoded,
     batch_fast_flags_from_samples,
+    compile_spire_net,
     import_weights,
     packed_layout,
     packed_views,
@@ -605,7 +606,7 @@ class TorchPolicy:
         """``critic`` (a critic run's training actor, notes/critic/contract.md 3): every launch takes the frames'
         CRIT rows and runs ``SpireNet.forward_critic``; the readback row is logits | value | vc[3] and
         :class:`PolicyOut` carries ``values_c``. The logits are computed before CRIT is read (FP2)."""
-        assert not frozen or isinstance(weights, FileWeightSource), "a frozen policy reads versions from weight files"
+        assert not frozen or hasattr(weights, "latest_version"), "a frozen policy reads versions from weight source"
         assert not critic or (net.critic is not None and not frozen), \
             "a critic policy: a network with model.critic, not the kickstart teacher"
         self.critic = critic
@@ -652,7 +653,7 @@ class TorchPolicy:
         # compile_model: the graphs replay a torch.compile'd forward (dynamic shapes; GraphRunner warms up eagerly
         # before every capture, so compilation never happens inside one). Weights still load into ``net``. A critic
         # policy compiles its graphs' entry ``forward_critic`` (torch.compile wraps ``forward`` only; tree p7).
-        fwd = torch.compile(net, dynamic=True).eval() if compile_model and not critic else net
+        fwd = compile_spire_net(net).eval() if compile_model and not critic else net
         critic_fwd = torch.compile(net.forward_critic, dynamic=True) if compile_model and critic else None
         self.runner = (GraphRunner(fwd, tokenizer, max_graphs=max_graphs, critic=critic,  # type: ignore[arg-type]
                                    critic_forward=critic_fwd, include_pwin=include_pwin)
@@ -676,9 +677,15 @@ class TorchPolicy:
 
     # ------------------------------------------------------------------ weights
     def _poll_loop(self, interval: float) -> None:
+        wait_fn = getattr(self._source, "wait_for_newer", None)
         while not self._stop.is_set():
             self._poll_once()
-            self._stop.wait(interval)
+            if wait_fn is not None:
+                staged = self._staged
+                have = max(self._adopted, -1 if staged is None else staged[0])
+                wait_fn(have, min(interval, 0.25))
+            else:
+                self._stop.wait(interval)
 
     def _poll_once(self) -> None:
         """Stage weights newer than the adopted / already staged ones. ``have`` is derived from those
@@ -686,12 +693,19 @@ class TorchPolicy:
         before adopting them (it reads, then clears ``_staged``) are fetched again."""
         assert self._source is not None
         staged = self._staged
+        have = max(self._adopted, -1 if staged is None else staged[0])
         if self.frozen:  # the learner's version only (no weights are read)
-            v = cast(FileWeightSource, self._source).latest_version()
-            if v > max(self._adopted, -1 if staged is None else staged[0]):
+            v = int(self._source.latest_version())  # type: ignore[attr-defined]
+            if v > have:
                 self._staged = (v, None)  # type: ignore[assignment]
             return
-        got = self._source.poll(max(self._adopted, -1 if staged is None else staged[0]))
+        poll_snap = getattr(self._source, "poll_snapshot", None)
+        if poll_snap is not None:
+            got_snap = poll_snap(have)
+            if got_snap is not None:
+                self._staged = got_snap
+            return
+        got = self._source.poll(have)
         if got is not None:
             if self.cuda:  # pinned staging here, off the hot loop: refresh() then queues the copies only
                 self._staged = (got[0], PinnedState(got[1]))
@@ -721,8 +735,8 @@ class TorchPolicy:
         t = time.perf_counter_ns()
         # on the inference stream: batches already launched there finish with the old weights
         with torch.no_grad(), torch.cuda.stream(self.stream) if self.stream is not None else nullcontext():
-            if isinstance(sd, PinnedState):
-                sd.load_into(self.net)
+            if hasattr(sd, "load_into"):
+                sd.load_into(self.net)  # type: ignore[union-attr]
             else:
                 import_weights(self.net, sd)
         self.version = self._adopted = version
@@ -905,9 +919,12 @@ class TorchPolicy:
         host.copy_(dev, non_blocking=True)
         ev = torch.cuda.Event()
         ev.record()
-        choices = (sample_choice_keys([enc.sample(i) for i in range(lo, hi)], self._verb_slot, shape.actions,
-                                      exclude_discard_potion=self._exclude_discard_potion)
-                   if self._choice_uniform else None)
+        choices: np.ndarray | None = None
+        if self._choice_uniform and exploration is not None:
+            explored = np.flatnonzero(exploration > 0)
+            choices = np.full((n, shape.actions), -1, np.int64)
+            choices[explored] = sample_choice_keys([enc.sample(lo + i) for i in explored.tolist()], self._verb_slot,
+                                                   shape.actions, exclude_discard_potion=self._exclude_discard_potion)
         pot_mask = (encoded_potion_mask(enc, lo, hi, self._verb_slot, shape.actions)
                     if pot_eps is not None else None)
         return _Launched(host, ev, shape, stage, t1 - t0, time.perf_counter_ns() - t1, exploration, choices, combat, rng,
@@ -986,7 +1003,9 @@ class TorchPolicy:
             np.log(eps, out=log_eps, where=eps > 0)
             log_uniform = log_eps - np.log(legal.sum(1, keepdims=True))
             if choice_keys is not None:
-                reference = choice_uniform_probs_numpy(legal, choice_keys)
+                explored = np.flatnonzero(exploration > 0)  # the uniform term of the other rows is -inf anyway
+                reference = np.zeros(legal.shape, np.float64)
+                reference[explored] = choice_uniform_probs_numpy(legal[explored], choice_keys[explored])
                 pos = legal & (reference > 0)
                 log_uniform = np.where(pos, log_eps + np.log(np.where(pos, reference, 1.0)), -np.inf)
             logp_all = np.where(legal, np.logaddexp(logp_all + np.log1p(-eps), log_uniform), 0.0)
@@ -1120,8 +1139,8 @@ class _Env:
             # cannot be encoded. Keep the last observed rows, rather than inventing deaths.
             assert frame.is_terminal and frame.result == Result.ABORTED, "only aborted terminals may omit SEATS"
             return
-        hp = tuple(int(value) for value in seats[:, SeatCol.HP])
-        alive = tuple(bool(value) for value in seats[:, SeatCol.ALIVE])
+        hp = tuple(seats[:, _S_HP].tolist())
+        alive = tuple(map(bool, seats[:, _S_ALIVE].tolist()))
         assert self.job is not None and len(alive) == len(self.job.characters)
         previous = self.final_alive or (True,) * len(alive)
         if not frame.is_terminal or (frame.result == Result.LOSS and
@@ -1306,6 +1325,7 @@ class _HcSlot:
     rarity_score: float = 0.0
     rarity_threshold: float | None = None
     is_rare: bool = False
+    fork_group: int = 0  # shared RLOO sibling group across replays of one banked snapshot (0 = off)
 
 
 @dataclass(eq=False)
@@ -1327,6 +1347,7 @@ class _HardCase:
     free: list[int] = field(default_factory=list)
     pending_count: int = 0
     tag: int = 0
+    next_fork_group: int = 1
 
 
 def group_ranges(buckets: np.ndarray, min_group: int, max_batch: int) -> list[tuple[int, int]]:
@@ -1633,9 +1654,10 @@ class Actor:
                         (self.source.exhausted or all(e.dead for e in self.envs)):
                     break
                 had_ready = bool(self.ready)
-                if self.inflight or (had_ready and spin):
+                if self.inflight or (had_ready and spin and not isinstance(self.mux, PosixPipeMux)):
                     # sub-millisecond scheduling: a blocking wait on Windows sleeps to the next timer tick
-                    # (1-15.6 ms), so batching waits and device waits poll instead of blocking
+                    # (1-15.6 ms), so batching waits and device waits poll instead of blocking; Linux epoll
+                    # has sub-millisecond kernel timers and wakes immediately on any readable fd without burning CPU.
                     timeout = 0.0
                 elif had_ready:
                     timeout = max(0.0, (ready_since + max_wait - time.perf_counter_ns()) / 1e9) if self._busy else 0.0
@@ -1702,14 +1724,31 @@ class Actor:
         t0 = time.perf_counter_ns()
         mux = self.mux
         if mux is not None:  # pipe transport: poll() hands every complete frame to _handle directly
+            handle = self._handle
+            q_got = 0
+            while True:
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                handle(*item)
+                q_got += 1
             w0 = mux.wait_ns
-            got = mux.poll(timeout)
+            got = mux.poll(0.0 if q_got else timeout)
             wait = mux.wait_ns - w0
+            while True:
+                try:
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                handle(*item)
+                q_got += 1
             clock.add(_WAIT, wait)
             dt = time.perf_counter_ns() - t0
-            clock.add(_RECV if got else _IDLE, dt - wait)  # an empty poll is idle
+            any_got = got > 0 or q_got > 0
+            clock.add(_RECV if any_got else _IDLE, dt - wait)  # an empty poll is idle
             self._pump_ns = dt
-            return got > 0
+            return any_got
         else:
             try:
                 item = q.get(timeout=timeout) if timeout > 0 else q.get_nowait()
@@ -1872,16 +1911,15 @@ class Actor:
         no host TERMINAL); the host is RESET for the next episode (it counts the open one as abandoned)."""
         if not f.glob[G.IN_COMBAT]:
             return False
-        piles_all = seat_pile_totals(f, include_exhaust=True)
-        piles_noex = seat_pile_totals(f, include_exhaust=False)
-        ma = int(piles_all.max())
-        mn = int(piles_noex.max())
+        piles_all, piles_noex = _seat_pile_lists(f)
+        ma = max(piles_all)
+        mn = max(piles_noex)
         if ma > env.max_pile_all:
             env.max_pile_all = ma
         if mn > env.max_pile_no_exhaust:
             env.max_pile_no_exhaust = mn
         piles = piles_noex if self.cfg.pile_cap_exclude_exhaust else piles_all
-        seat = int(piles.argmax())
+        seat = piles.index(max(piles))
         if piles[seat] <= self.cfg.pile_cap:
             return False
         facts = frame_facts(f)
@@ -2250,10 +2288,10 @@ class Actor:
                                 env.scout_combat_id = None
                                 env.scout_combat_floor = -1
                 store.add_scout_step(env.env_id, stored_facts)
-        elif store is not None:
-            add = store.add_step
+        elif store is not None and live:
             samples = b.samples
-            lp, vl = (logp if sel is None else logp[sel]).tolist(), (value if sel is None else value[sel]).tolist()
+            lp = (logp if sel is None else logp[sel]).tolist()
+            vl = (value if sel is None else value[sel]).tolist()
             advisor = self.advisor
             plan_advisor = (
                 self.plan_advisor
@@ -2261,8 +2299,12 @@ class Actor:
                 else None
             )
             n_live = len(live)
-            advice: list[Any] = [None] * n_live
-            judged: list[Any] = [NO_JUDGE] * n_live if store.judged else [None] * n_live
+            advices_batch: list[Any] | None = None
+            judgeds_batch: list[Any] | None = None
+            if store.advice:
+                advices_batch = [None] * n_live
+            if store.judged:
+                judgeds_batch = [NO_JUDGE] * n_live
             if advisor is not None or plan_advisor is not None:
                 ta = time.perf_counter_ns()
                 v_list = verbs.tolist()
@@ -2271,65 +2313,83 @@ class Actor:
                     cycle = envs[i].cycle
                     bans = () if cycle is None else cycle.active_bans
                     if advisor is not None:
-                        if advisor.rules:
-                            advice[k] = advisor.candidate(frames[i], bans, a_list[k])
-                        if advisor.habits:
-                            judged[k] = advisor.judge(frames[i], bans, a_list[k], v_list[k])
-                    if plan_advisor is not None and (judged[k] is None or judged[k][0] < 0):
+                        if advisor.rules and advices_batch is not None:
+                            advices_batch[k] = advisor.candidate(frames[i], bans, a_list[k])
+                        if advisor.habits and judgeds_batch is not None:
+                            judgeds_batch[k] = advisor.judge(frames[i], bans, a_list[k], v_list[k])
+                    if plan_advisor is not None and judgeds_batch is not None and judgeds_batch[k][0] < 0:
                         pid = envs[i].plan_id
                         if pid > 0 and not (self.plan_lib is not None and self.plan_lib.is_ban_plan(pid)):
                             sign = plan_advisor.judge(frames[i], bans, a_list[k], pid)
                             if sign:
-                                judged[k] = (plan_rule_offset + pid - 1, sign)
+                                judgeds_batch[k] = (plan_rule_offset + pid - 1, sign)
                                 if self.plan_stats is not None:
                                     self.plan_stats.record_teach(pid, sign > 0)
                 t_advice = time.perf_counter_ns() - ta
-            # per-step keyword records, given exactly when the store records them (spire.taste, spire.temperature)
-            extra: list[dict[str, Any]] = [{} for _ in live]
-            if taste_rec is not None:
-                for k in range(n_live):
-                    extra[k]["taste"] = taste_rec[k]
+            beh_temps_batch: list[float] | None = None
             if store.beh_temp:
                 assert out.beh_temp is not None, "the store records beh_temp: the policy must report it"
-                for k, x in enumerate((out.beh_temp if sel is None else out.beh_temp[sel]).tolist()):
-                    extra[k]["beh_temp"] = x
+                beh_temps_batch = (out.beh_temp if sel is None else out.beh_temp[sel]).tolist()
+            beh_max_batch: list[float] | None = None
             if store.beh_max_prob:
                 assert out.max_prob is not None, "the store records beh_max_prob: the policy must report it"
-                for k, x in enumerate((out.max_prob if sel is None else out.max_prob[sel]).tolist()):
-                    extra[k]["beh_max_prob"] = x
+                beh_max_batch = (out.max_prob if sel is None else out.max_prob[sel]).tolist()
+            critics_batch: list[tuple[np.ndarray, np.ndarray]] | None = None
             if store.critic:  # the tower's values and the CRIT row of each step (notes/critic/contract.md 3)
                 assert out.values_c is not None and b.crit is not None, "a critic store needs the tower's values"
-                for k, i in enumerate(live):
-                    extra[k]["critic"] = (out.values_c[i - lo], b.crit[i])
-            for k, i in enumerate(live):
-                cycle = envs[i].cycle
-                stored_facts = facts[i] if cycle is None else \
-                    facts[i]._replace(n_actions=facts[i].n_actions - len(cycle.active_bans))
-                add(envs[i].env_id, stored_facts, samples[i], a_list[k], lp[k], vl[k], version, advice[k], judged[k],
-                    **extra[k])
+                critics_batch = [(out.values_c[i - lo], b.crit[i]) for i in live]
+            if sel is None:
+                live_eids = [envs[i].env_id for i in range(lo, hi)]
+                live_samples = samples[lo:hi]
+                live_facts = [
+                    facts[i] if (envs[i].cycle is None or not envs[i].cycle.active_bans)
+                    else facts[i]._replace(n_actions=facts[i].n_actions - len(envs[i].cycle.active_bans))
+                    for i in range(lo, hi)
+                ]
+            else:
+                live_eids = [envs[i].env_id for i in live]
+                live_samples = [samples[i] for i in live]
+                live_facts = [
+                    facts[i] if (envs[i].cycle is None or not envs[i].cycle.active_bans)
+                    else facts[i]._replace(n_actions=facts[i].n_actions - len(envs[i].cycle.active_bans))
+                    for i in live
+                ]
+            store.add_batch(
+                live_eids, live_facts, live_samples, a_list, lp, vl, version,
+                advices_batch, judgeds_batch,
+                tastes=taste_rec if store.taste else None,
+                beh_temps=beh_temps_batch,
+                beh_max_probs=beh_max_batch,
+                critics=critics_batch,
+            )
         on_decision = self.on_decision
+        counters = self.counters
+        verbs_list = verbs.tolist()
         for k, i in enumerate(live):
             env, f, fa = envs[i], frames[i], facts[i]
+            act_k = a_list[k]
+            verb_k = verbs_list[k]
             if on_decision is not None:
-                on_decision(env.env_id, f, a_list[k])
+                on_decision(env.env_id, f, act_k)
             if env.history is not None:
-                self.counters.card_offer_reopens += env.history.record(f, b.samples[i], a_list[k])
-            if env.cycle is not None:
-                status = env.cycle.status
-                self.counters.cycle_ban_decisions += status.banned
-                self.counters.cycle_ban_all_banned += status.all_banned
-                self.counters.cycle_ban_capacity_hits += status.capacity_hits
+                counters.card_offer_reopens += env.history.record(f, b.samples[i], act_k)
+            cyc = env.cycle
+            if cyc is not None:
+                status = cyc.status
+                counters.cycle_ban_decisions += status.banned
+                counters.cycle_ban_all_banned += status.all_banned
+                counters.cycle_ban_capacity_hits += status.capacity_hits
                 if status.removal_rule:
-                    assert self.rules_mode == "free" or a_list[k] == env.cycle.rule_row
-                    if a_list[k] == env.cycle.rule_row:  # "free": the steps on which the policy chose the rule's row
+                    assert self.rules_mode == "free" or act_k == cyc.rule_row
+                    if act_k == cyc.rule_row:  # "free": the steps on which the policy chose the rule's row
                         env.removal["steps"] += 1
-                        if env.cycle.rule_class is not None:
-                            env.removal[env.cycle.rule_class] += 1
+                        if cyc.rule_class is not None:
+                            env.removal[cyc.rule_class] += 1
                     if self.rules_mode != "mask":
-                        self._rules_step(env, a_list[k] == env.cycle.rule_row, int(verbs[k]))
-                env.cycle.record(f, a_list[k])
+                        self._rules_step(env, act_k == cyc.rule_row, verb_k)
+                cyc.record(f, act_k)
             env.decisions += 1
-            env.action_verbs[int(verbs[k])] += 1
+            env.action_verbs[verb_k] += 1
             env.decision_kinds[fa.kind] += 1
             if env.version_first < 0:
                 env.version_first = version
@@ -3111,7 +3171,7 @@ class Actor:
             assert same_obs(item, fork.frame.payload), f"child {kid.hello.pid}: first frame differs from the parent's"
             self._adopt(env, fork, child.first(item))
             return True
-        if type(item) is not bytearray:  # the stdout reader hands over bytearrays (proto.read_message)
+        if type(item) not in (bytes, bytearray):  # stdout reader yields bytearray; PosixPipeMux yields bytes
             return False
         mt = msg_type(item)
         if fork.error:  # the OBS re-sent after the ERROR: the game is where it was
@@ -3414,7 +3474,8 @@ class Actor:
         free: list[int] = []
         if cfg.uses_forks:
             assert self.gym is None, "hard_case midrun_fork/mixed cannot share an actor with practice"
-            assert self.mux is None, "hard_case midrun_fork/mixed requires the stdio transport"
+            assert self.mux is None or isinstance(self.mux, PosixPipeMux), \
+                "hard_case midrun_fork/mixed requires the stdio or Linux PosixPipeMux (epoll) transport"
             assert not self.cfg.reset_flags & ResetFlag.ELIDE_UNCHANGED, \
                 "hard_case midrun_fork/mixed requires complete frames (no ELIDE_UNCHANGED)"
             assert all(isinstance(e.host, HostProcess) for e in self.envs), \
@@ -3425,9 +3486,20 @@ class Actor:
             assert not {e.env_id for e in self.envs} & set(range(hc_base, hc_base + n_slots)), \
                 "hc_env_id_base overlaps host env ids"
             sock_path = f"{cfg.socket_dir}/hc{os.getpid()}-{hc_base}.sock"
-            pool = (pool_factory(sock_path, self.q.put, backlog=max(64, n))
+            if isinstance(self.mux, PosixPipeMux):
+                _q_put = self.q.put
+                _mux_wake = self.mux.wake
+
+                def _pool_put(item: tuple[int, int, object]) -> None:
+                    _q_put(item)
+                    _mux_wake()
+
+                put_cb: Callable[[tuple[int, int, object]], None] = _pool_put
+            else:
+                put_cb = self.q.put
+            pool = (pool_factory(sock_path, put_cb, backlog=max(64, n))
                     if pool_factory is not None
-                    else GymPool(sock_path, self.q.put, backlog=max(64, n)))
+                    else GymPool(sock_path, put_cb, backlog=max(64, n)))
             hosts = [e.host for e in self.envs]
             step_to = max(h.step_timeout for h in hosts)
             exp_h = hosts[0].expected_hashes
@@ -3610,7 +3682,7 @@ class Actor:
         """Handle parent-side reply (FORKED or ERROR+OBS) for an in-flight depth-1 snapshot capture."""
         hc = cast(_HardCase, self._hc)
         op = cast(_HcForkOp, env.hc_capture)
-        if type(item) is not bytearray:
+        if type(item) not in (bytes, bytearray):
             return False
         mt = msg_type(item)
         if op.error:
@@ -3674,6 +3746,9 @@ class Actor:
             slot.state = "bank"
             slot.ep_source = "hard_fork"
             slot.added_version = self.policy.version
+            if hc.cfg.rloo_alpha > 0.0:
+                slot.fork_group = hc.next_fork_group
+                hc.next_fork_group += 1
             accepted, evicted = hc.fork_bank.commit(
                 slot_idx, fork_floor=slot.fork_floor, added_version=slot.added_version, seed=slot.job.seed,
             )
@@ -3701,6 +3776,9 @@ class Actor:
             slot.state = "bank"
             slot.ep_source = "rare_fork"
             slot.added_version = self.policy.version
+            if hc.cfg.rloo_alpha > 0.0:
+                slot.fork_group = hc.next_fork_group
+                hc.next_fork_group += 1
             accepted, evicted = hc.rare_fork_bank.commit(
                 slot_idx, fork_floor=slot.fork_floor, added_version=slot.added_version, seed=slot.job.seed,
             )
@@ -3786,6 +3864,7 @@ class Actor:
             rarity_score=snap_slot.rarity_score,
             rarity_threshold=snap_slot.rarity_threshold,
             is_rare=snap_slot.is_rare,
+            fork_group=snap_slot.fork_group,
         )
         kid_env.dead = kid_env.discard = False
         kid_env.job = None
@@ -3845,7 +3924,7 @@ class Actor:
         kid_env.decision_kinds.clear()
         kid_env.removal.clear()
         kid_env.rules.clear()
-        self.store.fork_episode(slot.track, kid_env.env_id, game=True, use_main_stats=True)
+        self.store.fork_episode(slot.track, kid_env.env_id, game=True, fork_group=slot.fork_group, use_main_stats=True)
         if self.taste is not None:
             self.taste.begin(kid_env.env_id, slot.job.characters)
         self.counters.episodes_started += 1
@@ -4182,6 +4261,34 @@ _S_PILES = [int(SeatCol.HAND_COUNT), int(SeatCol.DRAW_COUNT), int(SeatCol.DISCAR
 _S_PILES_NO_EXHAUST = [int(SeatCol.HAND_COUNT), int(SeatCol.DRAW_COUNT), int(SeatCol.DISCARD_COUNT)]
 _S_SEAT, _S_VISIBLE = int(SeatCol.SEAT), int(SeatCol.PRIVATE_VISIBLE)
 _C_ZONE, _C_SEAT, _C_COUNT, _Z_PLAY = int(CardCol.ZONE), int(CardCol.SEAT), int(CardCol.COUNT), int(Zone.PLAY)
+
+
+_S_PILE_ROW = [_S_SEAT, _S_VISIBLE, *_S_PILES]
+_S_HP, _S_ALIVE = int(SeatCol.HP), int(SeatCol.ALIVE)
+
+
+def _seat_pile_lists(frame: Frame) -> tuple[list[int], list[int]]:
+    """:func:`seat_pile_totals` with and without EXHAUST in one pass (per-decision hot path: plain Python beats
+    numpy on 1-4 seats)."""
+    full: list[int] = []
+    no_exhaust: list[int] = []
+    visible: list[int] = []
+    for i, (seat, vis, hand, draw, discard, exhaust) in enumerate(frame.table(Table.SEATS)[:, _S_PILE_ROW].tolist()):
+        assert seat == i, "SEATS rows in seat order"
+        no_exhaust.append(hand + draw + discard)
+        full.append(hand + draw + discard + exhaust)
+        visible.append(vis)
+    cards = frame.table(Table.CARDS)
+    for row in np.flatnonzero(cards[:, _C_ZONE] == _Z_PLAY).tolist():
+        seat, count = int(cards[row, _C_SEAT]), int(cards[row, _C_COUNT])
+        full[seat] += count
+        no_exhaust[seat] += count
+    for i, vis in enumerate(visible):
+        if vis:
+            assert no_exhaust[i] >= 0 and full[i] >= 0, "negative pile count of a visible seat"
+        else:
+            full[i] = no_exhaust[i] = -1
+    return full, no_exhaust
 
 
 def seat_pile_totals(frame: Frame, *, include_exhaust: bool = True) -> np.ndarray:

@@ -304,9 +304,17 @@ def test_hard_case_config_validation_and_roundtrip(tmp_path: Path) -> None:
             episodes=EpisodeDist(seeds="host"),
             hard_case=HardCaseConfig(mode="seed_replay", p_hard=0.5),
         ))
-    with pytest.raises(AssertionError, match="stdio"):
+    import sys
+    if sys.platform != "linux":
+        with pytest.raises(AssertionError, match="stdio"):
+            check_hard_case(TrainConfig(
+                run_name="bad_pipe",
+                hosts=HostSection(transport="pipe"),
+                hard_case=HardCaseConfig(mode="midrun_fork", p_hard=0.5),
+            ))
+    else:
         check_hard_case(TrainConfig(
-            run_name="bad_pipe",
+            run_name="ok_linux_pipe",
             hosts=HostSection(transport="pipe"),
             hard_case=HardCaseConfig(mode="midrun_fork", p_hard=0.5),
         ))

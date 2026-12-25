@@ -127,6 +127,9 @@ class HardCaseConfig:
     # Optional floor filter & Act-3-Boss prioritization for Windows-native seed_replay (0 / False = off)
     seed_min_floor: int = 0
     seed_floor_priority: bool = False
+    # Optional RLOO sibling variance reduction across replays of the same banked mid-run snapshot (0.0 = off)
+    rloo_alpha: float = 0.0
+    rloo_sibling_barrier: bool = False
 
     def __post_init__(self) -> None:
         assert self.mode in HARD_CASE_MODES, f"hard_case.mode {self.mode!r}: expected one of {HARD_CASE_MODES}"
@@ -210,6 +213,10 @@ class HardCaseConfig:
         assert isinstance(self.seed, int) and not isinstance(self.seed, bool), f"hard_case.seed {self.seed!r}"
         assert isinstance(self.seed_min_floor, int) and not isinstance(self.seed_min_floor, bool) and self.seed_min_floor >= 0, \
             f"hard_case.seed_min_floor {self.seed_min_floor!r}: must be int >= 0"
+        assert math.isfinite(self.rloo_alpha) and 0.0 <= self.rloo_alpha <= 1.0, \
+            f"hard_case.rloo_alpha {self.rloo_alpha}: must be in [0.0, 1.0]"
+        assert isinstance(self.rloo_sibling_barrier, bool), \
+            f"hard_case.rloo_sibling_barrier {self.rloo_sibling_barrier!r}: bool"
         assert isinstance(self.seed_floor_priority, bool), f"hard_case.seed_floor_priority {self.seed_floor_priority!r}"
 
     @property

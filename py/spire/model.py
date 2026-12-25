@@ -2197,6 +2197,8 @@ class GraphRunner:
             )
         except Exception:
             self._fwd_takes_flags = isinstance(fwd_target, (SpireNet, CompiledSpireNet))
+        # A compiled forward has one trunk per flag set: keep only the full baseline and its crystal variant.
+        self._full_flags_only = isinstance(fwd_target, CompiledSpireNet)
         self._eager_buf: Tensor | None = None
         self.device = next(net.parameters()).device
         if self.device.type != "cuda":
@@ -2272,6 +2274,8 @@ class GraphRunner:
         replay costs one host->device copy instead of one per tensor. Returns the first ``n`` rows
         of the static ``(B, A + 1)`` output ``logits | value`` (``critic``: ``(B, A + 4)`` = ``logits | value | vc``;
         fp32; concatenated inside the graph; valid until the next replay of any graph)."""
+        if self._full_flags_only:
+            flags = BatchFastFlags(True, flags.has_crystal, True, True)
         # Rare CRYSTAL batches (~0.05% of frames) bypass CUDA-graph capture to avoid wasting VRAM / evicting hot graphs.
         if self._fwd_takes_flags and self._has_crystal_mod and flags.has_crystal:
             size = int(host.numel())
@@ -2315,6 +2319,8 @@ class GraphRunner:
         """Replay (capturing on first use) the graph of ``(shape, flags)`` on a batch collated with
         ``shape=shape``; outputs of the first ``n`` samples. ``clone=False`` returns views of the
         graph's static outputs, valid only until the next replay of any graph."""
+        if self._full_flags_only:
+            flags = BatchFastFlags(True, flags.has_crystal, True, True)
         if self._fwd_takes_flags and self._has_crystal_mod and flags.has_crystal:
             inputs = {k: v.to(self.device, non_blocking=True) for k, v in batch.items()}
             with CAPTURE_LOCK, torch.autocast("cuda", dtype=self.dtype, cache_enabled=False):
@@ -2575,6 +2581,23 @@ class CompiledSpireNet(nn.Module):
         def _tc(fn: Callable[..., Any]) -> Any:
             return torch.compile(fn, dynamic=True, backend=backend)
 
+        def _tc_duck(fn: Callable[..., Any]) -> Any:
+            # dynamic=True without duck shapes trips a Dynamo guard assert on these (torch 2.11: "sources must not be
+            # empty for symbol"). The switch is read while tracing, i.e. inside the first call for a new shape class.
+            import torch.fx.experimental._config as fx_cfg
+
+            compiled = _tc(fn)
+
+            def call(*args: Any) -> Any:
+                prev = fx_cfg.use_duck_shape
+                fx_cfg.use_duck_shape = True
+                try:
+                    return compiled(*args)
+                finally:
+                    fx_cfg.use_duck_shape = prev
+
+            return call
+
         self._c_shared: Any = None
         if net._mech_slots is not None:
             mslots = net._mech_slots
@@ -2679,7 +2702,7 @@ class CompiledSpireNet(nn.Module):
                 sh = unpack_mech_shared(sh_packed, B, T, types.shape[0], types.device)
                 return ct2.extract_features(types, raw, rel, dest, B, T, shared=sh)
 
-            self._c_ct2 = _tc(_run_ct2)
+            self._c_ct2 = _tc_duck(_run_ct2)
 
         self._c_pf1: Any = None
         if has_pf1:
@@ -2749,8 +2772,8 @@ class CompiledSpireNet(nn.Module):
 
             self._c_mo1_init = _tc(_run_mo1_init)
             self._c_mo1_step = _tc(_macro_map_dp_step)
-            self._c_mo1_rest = _tc(_run_mo1_rest)
-            self._c_mo1_combat = _tc(_run_mo1_combat)
+            self._c_mo1_rest = _tc_duck(_run_mo1_rest)
+            self._c_mo1_combat = _tc_duck(_run_mo1_combat)
 
         self._c_fused_map_init: Any = None
         self._c_fused_map_step: Any = None
@@ -3226,7 +3249,12 @@ class CompiledSpireNet(nn.Module):
             self._c_dp1_combat = _tc(_run_dp1_combat)
 
         self._core_mod = _CoreForward(net, critic=critic, return_trunk=return_trunk)
-        self._c_core: Any = torch.compile(self._core_mod, dynamic=True, backend=backend)
+        # Inductor's matmul padding heuristic guards on batch-size ranges: every new range recompiled the trunk (70-90 s
+        # each, with the actor thread stalled behind CAPTURE_LOCK).
+        self._c_core: Any = torch.compile(
+            self._core_mod, dynamic=True, backend=backend,
+            options={"shape_padding": False} if backend == "inductor" else None,
+        )
 
     def _extract_all(self, batch: Batch, flags: BatchFastFlags = FULL_FAST_FLAGS) -> dict[str, Any]:
         net = self._orig_mod
