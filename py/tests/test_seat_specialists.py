@@ -81,3 +81,27 @@ def test_ppo_kl_brakes_the_distillation(tok: Tokenizer, segments: list[Segment])
     lr.set_seat_teachers(teachers)
     lr._last_ppo_kl = 0.011
     assert lr.update(segments)["seat_distil"]["lr_scale"] == pytest.approx(0.5)
+
+
+def test_solo_only_distillation_skips_multiseat_and_distils_value(tok: Tokenizer, segments: list[Segment]) -> None:
+    # Flip half the samples to 2-seat frames (cond[1] == 2) and verify solo_only leaves them untouched
+    # while distilling both policy KL and value MSE on solo frames.
+    solo_cfg = replace(DISTIL, seat_distil_solo_only=True, seat_distil_v_coef=0.5)
+    lr, teachers = _learner(tok, solo_cfg, "cpu")
+    with torch.no_grad():
+        for t in teachers.values():
+            for p in t.value_head.parameters():
+                p.add_(0.3 * torch.randn_like(p))
+    lr.set_seat_teachers(teachers)
+
+    all_coop = copy.deepcopy(segments)
+    for seg in all_coop:
+        for smp in seg.samples:
+            smp.cond[1] = 2
+    res_none = lr.update(all_coop)["seat_distil"]
+    assert res_none["rows"] == 0 and res_none["solo_only"] is True
+
+    res_solo = lr.update(segments)["seat_distil"]
+    assert res_solo["rows"] > 0 and res_solo["solo_only"] is True
+    assert np.isfinite(res_solo["kl"]) and np.isfinite(res_solo["v_mse"]) and res_solo["v_mse"] > 0.0
+

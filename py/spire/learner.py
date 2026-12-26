@@ -191,6 +191,8 @@ class PPOConfig:
     # relative to lr (0 = no step; hot-reloadable); ``seat_distil_dir`` "" = off.
     seat_distil_dir: str = ""
     seat_distil_coef: float = 0.0
+    seat_distil_v_coef: float = 0.0
+    seat_distil_solo_only: bool = False
     seat_distil_rows: int = 256
     seat_distil_every: int = 4  # updates between two steps (one step costs about half a PPO update)
     seat_distil_max_kl: float = 0.02
@@ -274,6 +276,8 @@ class PPOConfig:
         assert isinstance(self.exit_precond, bool), self.exit_precond
         assert isinstance(self.exit_apply_legal_mask, bool), self.exit_apply_legal_mask
         assert math.isfinite(self.seat_distil_coef) and self.seat_distil_coef >= 0.0, self.seat_distil_coef
+        assert math.isfinite(self.seat_distil_v_coef) and self.seat_distil_v_coef >= 0.0, self.seat_distil_v_coef
+        assert isinstance(self.seat_distil_solo_only, bool), self.seat_distil_solo_only
         assert self.seat_distil_coef == 0.0 or self.seat_distil_dir, "seat_distil_coef > 0 requires seat_distil_dir"
         assert self.seat_distil_rows >= 1 and self.seat_distil_every >= 1 and self.seat_distil_max_kl > 0.0
         if isinstance(self.potion_exploration_rooms, list):
@@ -361,6 +365,8 @@ _EXIT_CONFIG_DEFAULTS: tuple[tuple[str, Any], ...] = (
     ("exit_apply_legal_mask", False),
     ("seat_distil_dir", ""),
     ("seat_distil_coef", 0.0),
+    ("seat_distil_v_coef", 0.0),
+    ("seat_distil_solo_only", False),
     ("seat_distil_rows", 256),
     ("seat_distil_every", 4),
     ("seat_distil_max_kl", 0.02),
@@ -2517,16 +2523,23 @@ class Learner:
     # ------------------------------------------------------------------ seat distillation (spire.seat_specialists)
     def set_seat_teachers(self, nets: Mapping[int, nn.Module]) -> None:
         assert self.replica is None, "seat distillation refuses learner.replica_device"
-        self.seat_teachers = {cid: net.to(self.device).eval().requires_grad_(False) for cid, net in nets.items()}
+        dtype = torch.bfloat16 if (self.autocast and self.device.type == "cuda") else None
+        self.seat_teachers = {cid: net.to(device=self.device, dtype=dtype).eval().requires_grad_(False)
+                              for cid, net in nets.items()}
 
     def _seat_distil_rows_of(self, samples: Sequence[Any], n_legal: np.ndarray
                              ) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
         """This update's distillation rows as ``(character, bucket, rows, seats)`` groups: a seeded uniform draw of
-        steps with a choice, for each one uniformly drawn seat that has at least two actions."""
+        steps with a choice, for each one uniformly drawn seat that has at least two actions. With
+        ``seat_distil_solo_only``, multi-seat frames are skipped so single-player teachers never overwrite co-op play."""
         tok = self.tokenizer
         seat_slot = tok.layout.slot(Ent.ACTION, ActionCol.SEAT)  # type: ignore[attr-defined]
         rng = np.random.default_rng((self.cfg.seed, self.updates, 0x53656174))
         pool = np.flatnonzero(n_legal > 1)
+        if self.cfg.seat_distil_solo_only:
+            pool = np.asarray([i for i in pool.tolist() if int(samples[i].cond[1]) == 1], dtype=np.int64)
+        if not len(pool):
+            return []
         pool = rng.permutation(pool)[: self.cfg.seat_distil_rows]
         groups: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
         for i in pool.tolist():
@@ -2549,9 +2562,9 @@ class Learner:
         return out
 
     def _seat_distil_step(self, samples: Sequence[Any], n_legal: np.ndarray, lr: float) -> dict[str, Any]:
-        """One step on the mean within-seat KL(specialist || student) of a small draw of this update's samples. Same
-        precautions as :meth:`_exit_step` (gradient buffers kept, the capture stream, preconditioned step, KL guard);
-        CAPTURE_LOCK is taken per micro-batch so actor threads can capture in between."""
+        """One step on the mean within-seat KL(specialist || student) (+ optional value MSE) of a small draw of this
+        update's samples. Same precautions as :meth:`_exit_step` (gradient buffers kept, the capture stream,
+        preconditioned step, KL guard); CAPTURE_LOCK is taken per micro-batch so actor threads can capture in between."""
         cfg = self.cfg
         t0 = time.perf_counter()
         tok = self.tokenizer
@@ -2560,7 +2573,7 @@ class Learner:
         groups = self._seat_distil_rows_of(samples, n_legal)
         n_rows = sum(len(g[2]) for g in groups)
         if not n_rows:
-            return {"rows": 0}
+            return {"rows": 0, "solo_only": cfg.seat_distil_solo_only}
         cuda = self.device.type == "cuda"
         set_to_none = self.stepper is None
         side = main = None
@@ -2580,27 +2593,40 @@ class Learner:
                 return res
 
         def forward(char: int, rows: np.ndarray, seats: np.ndarray, train: bool
-                    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+                    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
             batch = {k: v.to(self.device, non_blocking=True)
                      for k, v in tok.collate([samples[int(i)] for i in rows]).items()}
             seat = action_column(batch, seat_slot)
             verb = action_column(batch, verb_slot)
             who = torch.as_tensor(seats, device=self.device)
             with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.autocast):
-                logits = self.model(batch)["logits"]
-                with torch.no_grad():
-                    t_logits = self.seat_teachers[char](batch)["logits"] if train else logits
+                s_out = self.model(batch)
+                logits = s_out["logits"]
+                if train:
+                    with torch.no_grad():
+                        t_out = self.seat_teachers[char](batch)
+                    t_logits = t_out["logits"]
+                else:
+                    t_out = s_out
+                    t_logits = logits
             kl, valid, agree = seat_kl(logits, t_logits, seat, verb, who)
-            return logits.float(), kl, valid, agree, kl.sum() / n_rows
+            if train and cfg.seat_distil_v_coef > 0.0:
+                dv2 = (s_out["value"].float() - t_out["value"].float()).square()
+                loss = (kl + cfg.seat_distil_v_coef * 0.5 * dv2).sum() / n_rows
+            else:
+                dv2 = torch.zeros_like(kl)
+                loss = kl.sum() / n_rows
+            return logits.float(), kl, dv2, valid, agree, loss
 
         self.opt.zero_grad(set_to_none=set_to_none)
         kl_sum: dict[int, list[Tensor]] = {}
         probe: tuple[int, np.ndarray, np.ndarray, Tensor] | None = None
         for char, _, rows, seats in groups:
             def step() -> tuple[Tensor, Tensor]:
-                logits, kl, valid, agree, loss = forward(char, rows, seats, True)
+                logits, kl, dv2, valid, agree, loss = forward(char, rows, seats, True)
                 loss.backward()
-                return logits.detach(), torch.stack([kl.detach().sum(), valid.sum(), (agree & valid).sum()]).float()
+                return logits.detach(), torch.stack([kl.detach().sum(), valid.sum(), (agree & valid).sum(),
+                                                     dv2.detach().sum()]).float()
             before, sums = on_side(step)
             kl_sum.setdefault(char, []).append(sums)
             if probe is None or len(rows) > len(probe[1]):
@@ -2608,7 +2634,9 @@ class Learner:
         totals = {c: torch.stack(v).sum(0).tolist() for c, v in kl_sum.items()}
         n_valid = max(1.0, sum(t[1] for t in totals.values()))
         out: dict[str, Any] = {
-            "rows": n_rows, "coef": cfg.seat_distil_coef, "kl": sum(t[0] for t in totals.values()) / n_valid,
+            "rows": n_rows, "coef": cfg.seat_distil_coef, "solo_only": cfg.seat_distil_solo_only,
+            "kl": sum(t[0] for t in totals.values()) / n_valid,
+            "v_mse": sum(t[3] for t in totals.values()) / max(1.0, float(n_rows)),
             "agree": sum(t[2] for t in totals.values()) / n_valid,
             "kl_by_character": {tok.vocab["character"].entries[c]: t[0] / max(1.0, t[1])  # type: ignore[attr-defined]
                                 for c, t in sorted(totals.items())}}
