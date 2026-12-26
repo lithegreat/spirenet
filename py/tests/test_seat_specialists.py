@@ -105,3 +105,17 @@ def test_solo_only_distillation_skips_multiseat_and_distils_value(tok: Tokenizer
     assert res_solo["rows"] > 0 and res_solo["solo_only"] is True
     assert np.isfinite(res_solo["kl"]) and np.isfinite(res_solo["v_mse"]) and res_solo["v_mse"] > 0.0
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_bf16_autocast_with_tactical_mech_teachers(tok: Tokenizer, segments: list[Segment]) -> None:
+    torch.manual_seed(0)
+    mc = replace(TINY, tactical_mech=True)
+    net = SpireNet(tok.layout, mc)
+    teacher = copy.deepcopy(net)
+    lr = Learner(net, tok, replace(DISTIL, bf16=True), device="cuda",
+                 size_fn=lambda s: tok.config.bucket(s.n_tokens), fast=True, graphs=True)
+    lr.set_seat_teachers({cid: copy.deepcopy(teacher) for cid in range(1, len(tok.vocab["character"].entries))})
+    res = lr.update(segments)["seat_distil"]
+    assert res["rows"] > 0 and np.isfinite(res["kl"])
+
+

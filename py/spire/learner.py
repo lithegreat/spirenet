@@ -2523,9 +2523,9 @@ class Learner:
     # ------------------------------------------------------------------ seat distillation (spire.seat_specialists)
     def set_seat_teachers(self, nets: Mapping[int, nn.Module]) -> None:
         assert self.replica is None, "seat distillation refuses learner.replica_device"
-        dtype = torch.bfloat16 if (self.autocast and self.device.type == "cuda") else None
-        self.seat_teachers = {cid: net.to(device=self.device, dtype=dtype).eval().requires_grad_(False)
-                              for cid, net in nets.items()}
+        # Keep teacher parameters/buffers in fp32 (forward runs under bf16 autocast) so float32
+        # lookup buffers in tactical_mech / macro_obs_v1 do not mismatch float32 index_add targets.
+        self.seat_teachers = {cid: net.to(self.device).eval().requires_grad_(False) for cid, net in nets.items()}
 
     def _seat_distil_rows_of(self, samples: Sequence[Any], n_legal: np.ndarray
                              ) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
